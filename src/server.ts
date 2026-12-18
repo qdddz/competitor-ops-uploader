@@ -16,7 +16,7 @@ function main() {
   const config = loadConfig();
 
   const pool = new Pool({
-    connectionString: config.databaseUrl,
+    ...config.database,
     max: 10,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 5_000,

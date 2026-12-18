@@ -8,6 +8,16 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    # 也可在部署平台通过 environment 拆分注入（如 DATABASE_URL=postgres://postgres-host:5432/aigc 搭配独立 DB_USER/DB_PASSWORD，
+    # 或全拆分 DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASSWORD/DB_SSL，亦兼容完整带账密的 DATABASE_URL）：
+    # environment:
+    #   DATABASE_URL: ${DATABASE_URL:-}
+    #   DB_HOST: ${DB_HOST:-}
+    #   DB_PORT: ${DB_PORT:-5432}
+    #   DB_NAME: ${DB_NAME:-}
+    #   DB_USER: ${DB_USER:-}
+    #   DB_PASSWORD: ${DB_PASSWORD:-}
+    #   DB_SSL: ${DB_SSL:-}
     ports:
       - "${PORT:-3800}:${PORT:-3800}"
     # 若与宿主机或同 VPC 内网服务通信且需额外 CA 证书，可按需取消注释挂载：

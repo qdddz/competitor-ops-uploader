@@ -60,7 +60,13 @@ npm run dev
 | `OBS_REGION` | 否 | `cn-north-4` | OBS 区域 |
 | `OBS_PATH_STYLE` | 否 | `true` | 是否启用路径风格访问 |
 | `OBS_CA_BUNDLE` | 否 | - | 自签名 CA 证书路径 |
-| `DATABASE_URL` | 是 | - | 同 VPC PostgreSQL 连接串 |
+| `DATABASE_URL` | 条件必填 | - | 同 VPC PostgreSQL 连接串（支持不含账密如 `postgres://postgres-host:5432/aigc` 搭配 `DB_USER`/`DB_PASSWORD`，也兼容完整带账密 URL） |
+| `DB_USER` | 条件必填 | - | 数据库用户名（与无账密 `DATABASE_URL` 或全拆分变量搭配；若同时存在则优先覆盖 `DATABASE_URL` 中的用户名） |
+| `DB_PASSWORD` | 条件必填 | - | 数据库密码（直接结构化传入 `pg.Pool`，含 `@`/`#`/`%`/`?`/`:` 等特殊字符无需 URL 转义；若存在则优先覆盖 `DATABASE_URL` 中的密码） |
+| `DB_HOST` | 条件必填 | - | 全拆分模式数据库主机（未提供 `DATABASE_URL` 时必填） |
+| `DB_PORT` | 否 | `5432` | 数据库端口（默认 `5432`） |
+| `DB_NAME` | 条件必填 | - | 全拆分模式数据库名（未提供 `DATABASE_URL` 时必填） |
+| `DB_SSL` | 否 | - | 是否启用 TLS（`true` / `false`，优先于 `DATABASE_URL` 中的 `sslmode`） |
 | `PORT` | 否 | `3800` | HTTP 服务监听端口 |
 | `ADMIN_PASSWORD` | 否 | - | 可选后台访问口令（设置后启用 HttpOnly Cookie 登录态） |
 

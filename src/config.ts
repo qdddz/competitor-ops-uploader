@@ -1,8 +1,17 @@
 import { validateHeaderValue } from 'node:http';
 
+export interface DatabasePoolConfig {
+  host: string;
+  port: number;
+  database: string;
+  user: string;
+  password: string;
+  ssl?: boolean | { rejectUnauthorized: boolean };
+}
+
 export interface AppConfig {
   port: number;
-  databaseUrl: string;
+  database: DatabasePoolConfig;
   adminPassword?: string;
   fileManager: {
     baseUrl: string;
@@ -92,22 +101,158 @@ function parseBoolean(raw: string | undefined, defaultValue: boolean, name: stri
   throw new ConfigError(`${name} must be "true" or "false"`);
 }
 
-function parsePort(raw: string | undefined): number {
+function parseOptionalBoolean(raw: string | undefined, name: string): boolean | undefined {
   if (raw === undefined || raw.trim() === '') {
-    return 3800;
+    return undefined;
+  }
+  return parseBoolean(raw, false, name);
+}
+
+function parsePortValue(raw: string | undefined, defaultValue: number, name: string): number {
+  if (raw === undefined || raw.trim() === '') {
+    return defaultValue;
   }
   const parsed = Number(raw.trim());
   if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
-    throw new ConfigError('PORT must be an integer between 1 and 65535');
+    throw new ConfigError(`${name} must be an integer between 1 and 65535`);
   }
   return parsed;
 }
 
-export function loadConfig(env: Record<string, string | undefined> = process.env): AppConfig {
-  const databaseUrl = (env.DATABASE_URL ?? '').trim();
-  if (!databaseUrl) {
-    throw new ConfigError('DATABASE_URL is required');
+interface ParsedUrlDatabase {
+  host: string;
+  port: number;
+  database: string;
+  user?: string;
+  password?: string;
+  ssl?: boolean | { rejectUnauthorized: boolean };
+}
+
+function safeDecodeComponent(value: string, fieldName: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    throw new ConfigError(`DATABASE_URL contains invalid percent-encoding in ${fieldName}`);
   }
+}
+
+function parseDatabaseUrl(rawUrl: string): ParsedUrlDatabase {
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    throw new ConfigError(
+      'DATABASE_URL must be a valid postgres:// or postgresql:// URL (if your password contains special characters, omit it from DATABASE_URL and set DB_USER / DB_PASSWORD)',
+    );
+  }
+
+  if (url.protocol !== 'postgres:' && url.protocol !== 'postgresql:') {
+    throw new ConfigError('DATABASE_URL must use postgres:// or postgresql:// protocol');
+  }
+
+  const rawHost = url.hostname.startsWith('[') && url.hostname.endsWith(']')
+    ? url.hostname.slice(1, -1)
+    : url.hostname;
+  const host = safeDecodeComponent(rawHost, 'host').trim();
+  if (!host) {
+    throw new ConfigError('DATABASE_URL must include a database host');
+  }
+
+  const port = parsePortValue(url.port || undefined, 5432, 'DATABASE_URL port');
+
+  const rawDb = url.pathname.replace(/^\/+/, '');
+  const database = safeDecodeComponent(rawDb, 'database').trim();
+  if (!database) {
+    throw new ConfigError('DATABASE_URL must include a database name in the path');
+  }
+
+  const user = url.username ? safeDecodeComponent(url.username, 'username').trim() : undefined;
+  const password = url.password ? safeDecodeComponent(url.password, 'password') : undefined;
+
+  let ssl: boolean | { rejectUnauthorized: boolean } | undefined;
+  const sslMode = url.searchParams.get('sslmode')?.trim().toLowerCase();
+  const sslFlag = url.searchParams.get('ssl')?.trim().toLowerCase();
+  if (sslMode) {
+    if (sslMode === 'disable') {
+      ssl = false;
+    } else if (sslMode === 'no-verify' || sslMode === 'allow') {
+      ssl = { rejectUnauthorized: false };
+    } else if (['require', 'prefer', 'verify-ca', 'verify-full'].includes(sslMode)) {
+      ssl = true;
+    } else {
+      throw new ConfigError(`Unsupported DATABASE_URL sslmode "${sslMode}"`);
+    }
+  } else if (sslFlag !== undefined) {
+    if (sslFlag === 'true' || sslFlag === '1') {
+      ssl = true;
+    } else if (sslFlag === 'false' || sslFlag === '0') {
+      ssl = false;
+    } else {
+      throw new ConfigError('DATABASE_URL ssl query parameter must be true or false');
+    }
+  }
+
+  return {
+    host,
+    port,
+    database,
+    ...(user ? { user } : {}),
+    ...(password !== undefined && password.length > 0 ? { password } : {}),
+    ...(ssl !== undefined ? { ssl } : {}),
+  };
+}
+
+export function loadDatabaseConfig(env: Record<string, string | undefined>): DatabasePoolConfig {
+  const databaseUrl = (env.DATABASE_URL ?? '').trim();
+  const envHost = (env.DB_HOST ?? '').trim();
+  const envName = (env.DB_NAME ?? '').trim();
+  const envUser = (env.DB_USER ?? '').trim();
+  const envPassword = env.DB_PASSWORD;
+  const envSsl = parseOptionalBoolean(env.DB_SSL, 'DB_SSL');
+
+  if (!databaseUrl && (!envHost || !envName)) {
+    throw new ConfigError(
+      'Database configuration is required: provide DATABASE_URL (with optional DB_USER/DB_PASSWORD) or DB_HOST and DB_NAME',
+    );
+  }
+
+  const parsedUrl = databaseUrl ? parseDatabaseUrl(databaseUrl) : undefined;
+
+  const host = envHost || parsedUrl?.host || '';
+  const port = env.DB_PORT?.trim()
+    ? parsePortValue(env.DB_PORT, 5432, 'DB_PORT')
+    : (parsedUrl?.port ?? 5432);
+  const database = envName || parsedUrl?.database || '';
+  const user = envUser || parsedUrl?.user || '';
+  const hasEnvPassword = envPassword !== undefined && envPassword.length > 0;
+  const password = hasEnvPassword ? envPassword : (parsedUrl?.password ?? '');
+  const ssl = envSsl !== undefined ? envSsl : parsedUrl?.ssl;
+
+  if (!host) {
+    throw new ConfigError('Database host is required (set DATABASE_URL or DB_HOST)');
+  }
+  if (!database) {
+    throw new ConfigError('Database name is required (set DATABASE_URL or DB_NAME)');
+  }
+  if (!user) {
+    throw new ConfigError('Database user is required (set DB_USER or include username in DATABASE_URL)');
+  }
+  if (!password) {
+    throw new ConfigError('Database password is required (set DB_PASSWORD or include password in DATABASE_URL)');
+  }
+
+  return {
+    host,
+    port,
+    database,
+    user,
+    password,
+    ...(ssl !== undefined ? { ssl } : {}),
+  };
+}
+
+export function loadConfig(env: Record<string, string | undefined> = process.env): AppConfig {
+  const database = loadDatabaseConfig(env);
 
   const baseUrl = parseOrigin(env.FILE_MANAGER_BASE_URL?.trim() || 'http://inner-elb:5010', 'FILE_MANAGER_BASE_URL');
   const internalAppId = parseInternalAppId(env.FILE_MANAGER_INTERNAL_APP_ID);
@@ -126,8 +271,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const adminPassword = (env.ADMIN_PASSWORD ?? '').trim() || undefined;
 
   return {
-    port: parsePort(env.PORT),
-    databaseUrl,
+    port: parsePortValue(env.PORT, 3800, 'PORT'),
+    database,
     ...(adminPassword ? { adminPassword } : {}),
     fileManager: {
       baseUrl,
