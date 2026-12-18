@@ -1,0 +1,15 @@
+services:
+  competitor-ops-uploader:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: competitor-ops-uploader:latest
+    container_name: competitor-ops-uploader
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${PORT:-3800}:${PORT:-3800}"
+    # 若与宿主机或同 VPC 内网服务通信且需额外 CA 证书，可按需取消注释挂载：
+    # volumes:
+    #   - /etc/ssl/certs/obs-ca.crt:/etc/ssl/certs/obs-ca.crt:ro

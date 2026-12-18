@@ -1,0 +1,29 @@
+{
+  "name": "competitor-ops-uploader",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Standalone single-container competitor preset video uploader and operations console for OBS + PostgreSQL.",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "start": "node dist/server.js",
+    "dev": "tsc -p tsconfig.json && node dist/server.js",
+    "test": "npm run build && node --test dist/test/*.test.js"
+  },
+  "dependencies": {
+    "busboy": "^1.6.0",
+    "dotenv": "^16.4.7",
+    "esdk-obs-nodejs": "3.26.8",
+    "express": "^4.21.2",
+    "pg": "^8.13.3",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/busboy": "^1.5.4",
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.15.30",
+    "@types/pg": "^8.11.11",
+    "typescript": "^5.8.2"
+  }
+}

@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>竞品视频运营管理台</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-main">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">CV</div>
+          <div>
+            <div class="brand-title-row">
+              <h1>竞品视频运营管理台</h1>
+              <span class="badge badge-neutral">__platform__ · preset · public</span>
+            </div>
+            <p class="brand-sub">同 VPC OBS 上传与 PostgreSQL 平台公共预制数据维护</p>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <span id="auth-notice" class="notice-pill hidden"></span>
+          <button id="logout-btn" class="btn btn-ghost hidden" type="button">退出登录</button>
+        </div>
+      </div>
+
+      <section id="status-bar" class="status-bar hidden" aria-label="系统连通性状态">
+        <div class="status-items">
+          <div class="status-chip" id="status-db">
+            <span class="dot"></span>
+            <span class="status-label">PostgreSQL</span>
+            <span class="status-detail" id="status-db-detail">待检测</span>
+          </div>
+          <div class="status-chip" id="status-fm">
+            <span class="dot"></span>
+            <span class="status-label">FileManager 临时凭据</span>
+            <span class="status-detail" id="status-fm-detail">待检测</span>
+          </div>
+          <div class="status-chip" id="status-media">
+            <span class="dot"></span>
+            <span class="status-label">FFmpeg / FFprobe</span>
+            <span class="status-detail" id="status-media-detail">待检测</span>
+          </div>
+        </div>
+        <button id="check-status-btn" class="btn btn-secondary btn-sm" type="button">检测连通性</button>
+      </section>
+    </header>
+
+    <main id="login-view" class="login-view hidden">
+      <div class="card login-card">
+        <h2>管理员验证</h2>
+        <p class="muted">当前服务已启用 <code>ADMIN_PASSWORD</code> 访问保护，请输入管理口令后继续。</p>
+        <form id="login-form" class="form-stack">
+          <label class="field">
+            <span>管理口令</span>
+            <input id="login-password" type="password" autocomplete="current-password" placeholder="请输入管理口令" required />
+          </label>
+          <div id="login-error" class="alert alert-error hidden"></div>
+          <button type="submit" class="btn btn-primary" id="login-submit-btn">进入管理台</button>
+        </form>
+      </div>
+    </main>
+
+    <main id="workspace-view" class="workspace-view hidden">
+      <section class="card upload-card">
+        <div class="card-header">
+          <div>
+            <h2>上传并预制竞品视频</h2>
+            <p class="muted">自动校验真实 MP4 容器、单视频流、≤ 50 MB、≤ 120 秒时长，未传封面时自动截取第 1 秒高清画面。</p>
+          </div>
+        </div>
+
+        <form id="upload-form" class="upload-layout">
+          <div class="media-column">
+            <div class="dropzone" id="video-dropzone" tabindex="0">
+              <input id="video-input" type="file" accept="video/mp4,.mp4" hidden />
+              <div id="video-empty" class="dropzone-empty">
+                <div class="dropzone-icon">🎬</div>
+                <div class="dropzone-title">拖拽 MP4 视频到此，或点击选择</div>
+                <div class="dropzone-hint">仅支持真实 MP4 · 大小 ≤ 50 MB · 时长 ≤ 120 秒</div>
+              </div>
+              <div id="video-preview-box" class="media-preview hidden">
+                <video id="video-local-player" controls muted playsinline></video>
+                <div class="media-meta-row">
+                  <span id="video-file-meta" class="mono"></span>
+                  <button type="button" id="clear-video-btn" class="btn btn-ghost btn-xs">更换视频</button>
+                </div>
+                <div id="video-client-warning" class="alert alert-warn hidden"></div>
+              </div>
+            </div>
+
+            <div class="dropzone dropzone-compact" id="cover-dropzone" tabindex="0">
+              <input id="cover-input" type="file" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" hidden />
+              <div id="cover-empty" class="dropzone-empty">
+                <div class="dropzone-title">可选封面图（JPG / PNG / WebP，≤ 10 MB）</div>
+                <div class="dropzone-hint">留空时系统将自动用 FFmpeg 截取视频第 1 秒生成 cover.jpg</div>
+              </div>
+              <div id="cover-preview-box" class="cover-preview hidden">
+                <img id="cover-local-img" alt="本地封面预览" />
+                <div class="cover-meta">
+                  <div id="cover-file-meta" class="mono"></div>
+                  <button type="button" id="clear-cover-btn" class="btn btn-ghost btn-xs">清除封面（改用自动截帧）</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="form-column">
+            <div class="form-grid">
+              <label class="field span-2">
+                <span>标题 <em class="req">*</em></span>
+                <input name="title" id="f-title" type="text" maxlength="256" placeholder="例如：某品牌旗舰手机夜景实测对比" required />
+              </label>
+
+              <label class="field">
+                <span>来源平台</span>
+                <select name="platform" id="f-platform">
+                  <option value="douyin" selected>抖音 (douyin)</option>
+                  <option value="kuaishou">快手 (kuaishou)</option>
+                  <option value="weibo">微博 (weibo)</option>
+                  <option value="preset">平台预制 (preset)</option>
+                </select>
+              </label>
+
+              <label class="field">
+                <span>外部视频 ID</span>
+                <input name="external_video_id" id="f-external-id" type="text" maxlength="128" placeholder="留空将自动填入本条记录 ULID" />
+              </label>
+
+              <label class="field">
+                <span>品牌名称</span>
+                <input name="brand_name" id="f-brand" type="text" maxlength="128" placeholder="例如：华为 / 小米 / 苹果" />
+              </label>
+
+              <label class="field">
+                <span>型号名称</span>
+                <input name="model_name" id="f-model" type="text" maxlength="128" placeholder="例如：Mate 70 Pro" />
+              </label>
+
+              <label class="field span-2">
+                <span>原始来源链接</span>
+                <input name="source_url" id="f-source-url" type="url" maxlength="2048" placeholder="https://..." />
+              </label>
+
+              <label class="field">
+                <span>原始发布日期</span>
+                <input name="published_on" id="f-published-on" type="date" />
+              </label>
+
+              <label class="field">
+                <span>排序权重（默认 100，越小越靠前）</span>
+                <input name="sort_order" id="f-sort-order" type="number" step="1" value="100" />
+              </label>
+
+              <label class="field">
+                <span>热度值 (heat_value)</span>
+                <input name="heat_value" id="f-heat" type="number" min="0" step="1" placeholder="留空则为 NULL" />
+              </label>
+
+              <label class="field">
+                <span>浏览量 (views)</span>
+                <input name="views" id="f-views" type="number" min="0" step="1" placeholder="留空则为 NULL" />
+              </label>
+
+              <label class="field span-2">
+                <span>入选理由</span>
+                <textarea name="reason" id="f-reason" rows="2" maxlength="4000" placeholder="说明该竞品视频的镜头节奏、卖点拆解或参考价值"></textarea>
+              </label>
+            </div>
+
+            <div id="upload-progress-wrap" class="progress-wrap hidden">
+              <div class="progress-label-row">
+                <span id="upload-progress-label">准备上传...</span>
+                <span id="upload-progress-pct" class="mono">0%</span>
+              </div>
+              <div class="progress-track">
+                <div id="upload-progress-bar" class="progress-bar"></div>
+              </div>
+            </div>
+
+            <div id="upload-error" class="alert alert-error hidden"></div>
+            <div id="upload-receipt" class="receipt hidden"></div>
+
+            <div class="form-actions">
+              <button type="reset" id="reset-form-btn" class="btn btn-ghost">重置表单</button>
+              <button type="submit" id="submit-upload-btn" class="btn btn-primary">校验并上传入库</button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <section class="card list-card">
+        <div class="card-header list-header">
+          <div>
+            <h2>已预制平台公共竞品 <span id="list-count" class="badge badge-neutral">0</span></h2>
+            <p class="muted">按 <code>COALESCE(heat_value, -1) DESC, sort_order ASC, id ASC</code> 排序，与线上展示逻辑一致。</p>
+          </div>
+          <div class="list-controls">
+            <input id="search-input" type="search" placeholder="筛选标题 / 品牌 / 型号..." />
+            <select id="filter-platform" aria-label="按平台筛选">
+              <option value="">全部平台</option>
+              <option value="douyin">抖音 (douyin)</option>
+              <option value="kuaishou">快手 (kuaishou)</option>
+              <option value="weibo">微博 (weibo)</option>
+              <option value="preset">平台预制 (preset)</option>
+            </select>
+            <button id="refresh-list-btn" class="btn btn-secondary" type="button">刷新列表</button>
+          </div>
+        </div>
+
+        <div id="preview-warning" class="alert alert-warn hidden"></div>
+        <div id="list-error" class="alert alert-error hidden"></div>
+        <div id="competitor-list" class="competitor-list"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 视频预览弹窗 -->
+  <dialog id="preview-modal" class="modal">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h3 id="preview-modal-title">视频预览</h3>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="preview-modal">关闭</button>
+      </div>
+      <div class="modal-body">
+        <video id="preview-modal-video" controls playsinline class="modal-player"></video>
+        <div id="preview-modal-meta" class="meta-grid"></div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- 快速编辑弹窗 -->
+  <dialog id="edit-modal" class="modal">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>编辑竞品元数据</h3>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="edit-modal">关闭</button>
+      </div>
+      <form id="edit-form" class="modal-body form-stack">
+        <input type="hidden" id="edit-id" />
+        <div class="form-grid">
+          <label class="field span-2">
+            <span>标题 <em class="req">*</em></span>
+            <input id="edit-title" type="text" maxlength="256" required />
+          </label>
+          <label class="field">
+            <span>来源平台</span>
+            <select id="edit-platform">
+              <option value="douyin">抖音 (douyin)</option>
+              <option value="kuaishou">快手 (kuaishou)</option>
+              <option value="weibo">微博 (weibo)</option>
+              <option value="preset">平台预制 (preset)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>外部视频 ID（留空填 ULID）</span>
+            <input id="edit-external-id" type="text" maxlength="128" />
+          </label>
+          <label class="field">
+            <span>品牌名称</span>
+            <input id="edit-brand" type="text" maxlength="128" />
+          </label>
+          <label class="field">
+            <span>型号名称</span>
+            <input id="edit-model" type="text" maxlength="128" />
+          </label>
+          <label class="field span-2">
+            <span>原始来源链接</span>
+            <input id="edit-source-url" type="url" maxlength="2048" />
+          </label>
+          <label class="field">
+            <span>原始发布日期</span>
+            <input id="edit-published-on" type="date" />
+          </label>
+          <label class="field">
+            <span>排序权重</span>
+            <input id="edit-sort-order" type="number" step="1" required />
+          </label>
+          <label class="field">
+            <span>热度值</span>
+            <input id="edit-heat" type="number" min="0" step="1" />
+          </label>
+          <label class="field">
+            <span>浏览量</span>
+            <input id="edit-views" type="number" min="0" step="1" />
+          </label>
+          <label class="field span-2">
+            <span>入选理由</span>
+            <textarea id="edit-reason" rows="3" maxlength="4000"></textarea>
+          </label>
+        </div>
+        <div id="edit-error" class="alert alert-error hidden"></div>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" data-close-modal="edit-modal">取消</button>
+          <button type="submit" id="save-edit-btn" class="btn btn-primary">保存修改</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- 二次确认下架弹窗 -->
+  <dialog id="delete-modal" class="modal">
+    <div class="modal-card modal-narrow">
+      <div class="modal-head">
+        <h3>确认下架该竞品视频？</h3>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="delete-modal">关闭</button>
+      </div>
+      <div class="modal-body form-stack">
+        <p id="delete-confirm-text" class="muted"></p>
+        <p class="muted">将执行软删除下架（同步写入 <code>deleted_at</code> 与 <code>delete_user_id = '__platform__'</code>），线上将不再展示。</p>
+        <input type="hidden" id="delete-id" />
+        <div id="delete-error" class="alert alert-error hidden"></div>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" data-close-modal="delete-modal">取消</button>
+          <button type="button" id="confirm-delete-btn" class="btn btn-danger">确认下架</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
