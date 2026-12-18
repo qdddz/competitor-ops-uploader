@@ -55,11 +55,11 @@ npm run dev
 | `FILE_MANAGER_INTERNAL_APP_ID` | 是 | - | FileManager 内部应用标识，**禁止包含 `_`** |
 | `FILE_MANAGER_INTERNAL_APP_SECRET` | 是 | - | HS256 签名密钥（标准 Base64 解码非空即可，兼容短密钥如 `fakeTokenKey`） |
 | `FILE_MANAGER_USER_ID` | 否 | `aigc-service` | 调用 FileManager 时透传的 `userId` |
-| `OBS_ENDPOINT` | 是 | - | OBS 端点（不再参与上传，保留作部署配置兼容校验） |
+| `OBS_ENDPOINT` | 否 | - | 可选 OBS 端点（不参与预签名上传，不做协议/格式强校验，可留空或填纯域名/`http://`/`https://`） |
 | `OBS_BUCKET` | 是 | - | 目标 OBS 桶名（用于 `resolveTempAccessUrls` 换取列表预览链接） |
-| `OBS_REGION` | 否 | `cn-north-4` | OBS 区域（不再参与上传，保留作部署配置兼容） |
-| `OBS_PATH_STYLE` | 否 | `true` | 路径风格开关（不再参与上传，保留作部署配置兼容） |
-| `OBS_CA_BUNDLE` | 否 | - | CA 证书路径配置（不再参与上传，保留作部署配置兼容） |
+| `OBS_REGION` | 否 | `cn-north-4` | OBS 区域（不参与预签名上传，保留作部署配置兼容） |
+| `OBS_PATH_STYLE` | 否 | `true` | 路径风格开关（不参与预签名上传，保留作部署配置兼容） |
+| `OBS_CA_BUNDLE` | 否 | - | CA 证书路径配置（不参与预签名上传，保留作部署配置兼容） |
 | `DATABASE_URL` | 条件必填 | - | 同 VPC PostgreSQL 连接串（支持不含账密如 `postgres://postgres-host:5432/aigc` 搭配 `DB_USER`/`DB_PASSWORD`，也兼容完整带账密 URL） |
 | `DB_USER` | 条件必填 | - | 数据库用户名（与无账密 `DATABASE_URL` 或全拆分变量搭配；若同时存在则优先覆盖 `DATABASE_URL` 中的用户名） |
 | `DB_PASSWORD` | 条件必填 | - | 数据库密码（直接结构化传入 `pg.Pool`，含 `@`/`#`/`%`/`?`/`:` 等特殊字符无需 URL 转义；若存在则优先覆盖 `DATABASE_URL` 中的密码） |

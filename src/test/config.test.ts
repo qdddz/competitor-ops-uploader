@@ -159,3 +159,27 @@ test('Missing or invalid database configuration throws ConfigError without leaki
       !err.message.includes('secret-value-xyz'),
   );
 });
+
+test('OBS_ENDPOINT is optional and accepts empty, bare domain, http://, and https:// values', () => {
+  const minEnv = {
+    FILE_MANAGER_INTERNAL_APP_ID: 'aigc-service',
+    FILE_MANAGER_INTERNAL_APP_SECRET: 'fakeTokenKey',
+    OBS_BUCKET: 'my-bucket',
+    DATABASE_URL: 'postgres://user:pass@postgres-host:5432/aigc',
+  };
+
+  const omitted = loadConfig(minEnv);
+  assert.equal(omitted.obs.endpoint, undefined);
+
+  const blank = loadConfig({ ...minEnv, OBS_ENDPOINT: '   ' });
+  assert.equal(blank.obs.endpoint, undefined);
+
+  const bareDomain = loadConfig({ ...minEnv, OBS_ENDPOINT: 'obs.cn-north-4.myhuaweicloud.com' });
+  assert.equal(bareDomain.obs.endpoint, 'obs.cn-north-4.myhuaweicloud.com');
+
+  const httpEndpoint = loadConfig({ ...minEnv, OBS_ENDPOINT: 'http://obs.internal:9000/custom' });
+  assert.equal(httpEndpoint.obs.endpoint, 'http://obs.internal:9000/custom');
+
+  const httpsEndpoint = loadConfig({ ...minEnv, OBS_ENDPOINT: 'https://obs.cn-north-4.myhuaweicloud.com' });
+  assert.equal(httpsEndpoint.obs.endpoint, 'https://obs.cn-north-4.myhuaweicloud.com');
+});

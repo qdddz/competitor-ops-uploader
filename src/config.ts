@@ -21,7 +21,7 @@ export interface AppConfig {
     userId: string;
   };
   obs: {
-    endpoint: string;
+    endpoint?: string;
     bucket: string;
     region: string;
     pathStyle: boolean;
@@ -260,7 +260,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const secretKey = decodeBase64Secret(internalAppSecret);
   const userId = parseUserId(env.FILE_MANAGER_USER_ID);
 
-  const endpoint = parseOrigin(env.OBS_ENDPOINT, 'OBS_ENDPOINT');
+  const endpoint = (env.OBS_ENDPOINT ?? '').trim() || undefined;
   const bucket = (env.OBS_BUCKET ?? '').trim();
   if (!bucket) {
     throw new ConfigError('OBS_BUCKET is required');
@@ -282,7 +282,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       userId,
     },
     obs: {
-      endpoint,
+      ...(endpoint ? { endpoint } : {}),
       bucket,
       region,
       pathStyle,
