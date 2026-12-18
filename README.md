@@ -1,12 +1,12 @@
 # Competitor Ops Uploader（竞品视频运营上传与管理台）
 
-独立、单容器部署的竞品视频运营上传与管理后台（Node.js + 中文单页 Web UI + 内置 `ffmpeg` / `ffprobe`），用于在同 VPC 内通过 FileManager 临时 STS 凭据向华为云 OBS 上传平台公共竞品视频，并读写 PostgreSQL `t_competitor_video` 预制数据。
+独立、单容器部署的竞品视频运营上传与管理后台（Node.js + 中文单页 Web UI + 内置 `ffmpeg` / `ffprobe`），用于在同 VPC 内通过 FileManager 预签名 PUT URL 向华为云 OBS 直传平台公共竞品视频，并读写 PostgreSQL `t_competitor_video` 预制数据。
 
 ## 核心特性
 
-- **零静态 AK/SK**：通过 `POST /v1/file/internal/credential/obs` 动态获取临时 OBS 凭据（内存缓存提前 30s 刷新、并发去重），使用 `esdk-obs-nodejs`（`SourceFile` 原生二进制流）上传。若 OBS 上传成功但 PostgreSQL 写库失败，自动尽力清理刚上传的对象避免孤儿文件。
+- **零静态 AK/SK 与预签名 PUT 直传**：通过 `POST /v1/file/internal/resource/presigned/url` 申请预签名上传地址，使用 Node.js 原生 `fetch` + 文件流直接 `PUT` 上传至对象键 `mcp-files/{appId}/{sha256}`（内容寻址）。列表预览同时兼容新记录（`mcp-files/`）与历史记录（`vgee/competitor/`）。
 - **双协议 JWT 签名**：
-  - `POST /v1/file/internal/credential/obs`：JWT `payload.sub` 为对象 `{ userId, appId, authType: 2 }`；
+  - `POST /v1/file/internal/resource/presigned/url`：JWT `payload.sub` 为对象 `{ userId, appId, authType: 2 }`，`iat` 为 epoch 毫秒；
   - `POST /v1/file/internal/resource/temp-access-url/batch`（异常回退单键 `/temp-access-url`）：JWT `payload.sub` 为 JSON 字符串 `JSON.stringify({ userId, authType: 2 })`；
   - 密钥 `FILE_MANAGER_INTERNAL_APP_SECRET` 按标准 Base64 解码为非空字节（兼容 `fakeTokenKey` 等短测试密钥及正式长密钥）。
 - **严格媒体探测与入库约束**：
@@ -55,11 +55,11 @@ npm run dev
 | `FILE_MANAGER_INTERNAL_APP_ID` | 是 | - | FileManager 内部应用标识，**禁止包含 `_`** |
 | `FILE_MANAGER_INTERNAL_APP_SECRET` | 是 | - | HS256 签名密钥（标准 Base64 解码非空即可，兼容短密钥如 `fakeTokenKey`） |
 | `FILE_MANAGER_USER_ID` | 否 | `aigc-service` | 调用 FileManager 时透传的 `userId` |
-| `OBS_ENDPOINT` | 是 | - | OBS 端点（如 `https://obs.cn-north-4.myhuaweicloud.com`） |
-| `OBS_BUCKET` | 是 | - | 目标 OBS 桶名 |
-| `OBS_REGION` | 否 | `cn-north-4` | OBS 区域 |
-| `OBS_PATH_STYLE` | 否 | `true` | 是否启用路径风格访问 |
-| `OBS_CA_BUNDLE` | 否 | - | 自签名 CA 证书路径 |
+| `OBS_ENDPOINT` | 是 | - | OBS 端点（不再参与上传，保留作部署配置兼容校验） |
+| `OBS_BUCKET` | 是 | - | 目标 OBS 桶名（用于 `resolveTempAccessUrls` 换取列表预览链接） |
+| `OBS_REGION` | 否 | `cn-north-4` | OBS 区域（不再参与上传，保留作部署配置兼容） |
+| `OBS_PATH_STYLE` | 否 | `true` | 路径风格开关（不再参与上传，保留作部署配置兼容） |
+| `OBS_CA_BUNDLE` | 否 | - | CA 证书路径配置（不再参与上传，保留作部署配置兼容） |
 | `DATABASE_URL` | 条件必填 | - | 同 VPC PostgreSQL 连接串（支持不含账密如 `postgres://postgres-host:5432/aigc` 搭配 `DB_USER`/`DB_PASSWORD`，也兼容完整带账密 URL） |
 | `DB_USER` | 条件必填 | - | 数据库用户名（与无账密 `DATABASE_URL` 或全拆分变量搭配；若同时存在则优先覆盖 `DATABASE_URL` 中的用户名） |
 | `DB_PASSWORD` | 条件必填 | - | 数据库密码（直接结构化传入 `pg.Pool`，含 `@`/`#`/`%`/`?`/`:` 等特殊字符无需 URL 转义；若存在则优先覆盖 `DATABASE_URL` 中的密码） |
@@ -72,12 +72,12 @@ npm run dev
 
 ## 常见排障
 
-1. **顶部「FileManager 临时凭据」显示失败**：
+1. **顶部「FileManager 预签名上传」显示失败**：
    - 检查 `FILE_MANAGER_BASE_URL` 是否为纯 origin（不可带尾部路径）且容器网络可达；
    - 检查 `FILE_MANAGER_INTERNAL_APP_ID` 是否包含 `_`，以及 `FILE_MANAGER_INTERNAL_APP_SECRET` 是否为合法标准 Base64。
 2. **列表页提示预览链接换取失败**：
    - 不影响列表查看、元数据编辑和软删除下架；通常为 FileManager `/v1/file/internal/resource/temp-access-url[/batch]` 网络不可达或对象键在对应桶内不存在。
-3. **OBS 上传报证书错误**：
-   - 将自签名 CA 挂载进容器并通过 `OBS_CA_BUNDLE` 指定路径，必要时确认 `OBS_PATH_STYLE=true` 与 `OBS_REGION`。
+3. **预签名 PUT 直传报 403 或网络/TLS 错误**：
+   - 确认 FileManager 返回的预签名 PUT URL 可在容器内直连且上传的 `Content-Type`（视频 `video/mp4` / 封面 `image/jpeg|png|webp`）与申请文件名扩展名一致；若内网使用自签名证书，可通过 Node `NODE_EXTRA_CA_CERTS` 挂载 CA 证书。
 4. **重复 `external_video_id` 提示 409**：
    - 同平台下 `(app_id, platform, external_video_id)` 存在未软删除唯一约束，更换外部 ID 或留空自动生成 ULID 即可。

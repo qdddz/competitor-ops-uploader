@@ -31,12 +31,8 @@ function main() {
   });
 
   const storage = new ObsStorageUploader({
-    endpoint: config.obs.endpoint,
-    bucket: config.obs.bucket,
-    region: config.obs.region,
-    pathStyle: config.obs.pathStyle,
-    caBundle: config.obs.caBundle,
-    getCredentials: () => fileManager.getObsCredentials(),
+    timeoutSeconds: 120,
+    requestUploadUrl: (sha256, fileName) => fileManager.requestUploadUrl(sha256, fileName),
   });
 
   const repository = new CompetitorRepository(pool);

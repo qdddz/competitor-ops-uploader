@@ -1,20 +1,17 @@
 import { createHmac } from 'node:crypto';
-import { validateHeaderValue } from 'node:http';
 import { decodeBase64Secret } from '../config.js';
 
 const JWT_HEADER_B64 = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
 const MAX_RESPONSE_BYTES = 64 * 1024;
-const EARLY_REFRESH_MS = 30_000;
-const MAX_TTL_SECONDS = 7200;
 const MAX_BATCH_KEYS = 100;
 const SINGLE_CONCURRENCY = 6;
+const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/u;
 
-export interface ObsTemporaryCredential {
-  accessKeyId: string;
-  secretAccessKey: string;
-  sessionToken?: string;
-  expiresAtMs: number;
-  refreshAtMs: number;
+export interface PresignedUploadTarget {
+  uploadUrl: string;
+  key: string;
+  downloadUrl?: string;
+  expiresAt?: string;
 }
 
 export interface FileManagerClientOptions {
@@ -46,7 +43,7 @@ function signHs256Jwt(payload: Record<string, unknown>, secretKey: Buffer): stri
 }
 
 /**
- * Signs JWT for POST /v1/file/internal/credential/obs (obs-credentials.ts protocol):
+ * Signs JWT for FileManager internal upload endpoints (POST /v1/file/internal/resource/presigned/url):
  * payload.sub is an OBJECT { userId, appId, authType: 2 }, iat is epoch ms.
  */
 export function signObsCredentialJwt(params: {
@@ -91,19 +88,6 @@ export function signTempAccessUrlJwt(params: {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
-}
-
-function isValidHeaderString(value: string): boolean {
-  try {
-    validateHeaderValue('Authorization', value);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function isValidCredentialPart(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0 && value.trim() === value && !/\p{Cc}/u.test(value);
 }
 
 function isSafeHttpUrl(value: unknown): value is string {
@@ -157,9 +141,6 @@ export class FileManagerClient {
   private readonly nowMs: () => number;
   private readonly timeoutMs: number;
 
-  private cachedCredential?: ObsTemporaryCredential;
-  private pendingCredential?: Promise<ObsTemporaryCredential>;
-
   constructor(options: FileManagerClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '');
     this.appId = options.appId;
@@ -172,38 +153,31 @@ export class FileManagerClient {
   }
 
   /**
-   * Obtains temporary OBS credentials from POST /v1/file/internal/credential/obs.
-   * Uses in-memory cache with 30s early refresh and deduplicates concurrent requests.
+   * Requests a presigned PUT upload URL from POST /v1/file/internal/resource/presigned/url.
    */
-  async getObsCredentials(forceRefresh = false): Promise<ObsTemporaryCredential> {
-    const current = this.cachedCredential;
-    if (!forceRefresh && current && this.nowMs() < current.refreshAtMs) {
-      return current;
+  async requestUploadUrl(
+    fileSha256: string,
+    fileName: string,
+    expireSeconds = 3600,
+  ): Promise<PresignedUploadTarget> {
+    if (typeof fileSha256 !== 'string' || !SHA256_HEX_REGEX.test(fileSha256)) {
+      throw new FileManagerError('Invalid file_sha256: expected 64 lowercase hex characters');
     }
-    if (!forceRefresh && this.pendingCredential) {
-      return this.pendingCredential;
+    if (
+      typeof fileName !== 'string' ||
+      fileName.trim().length === 0 ||
+      fileName.length > 255 ||
+      fileName.includes('/') ||
+      fileName.includes('\\') ||
+      fileName.includes('..') ||
+      /\p{Cc}/u.test(fileName)
+    ) {
+      throw new FileManagerError('Invalid file_name for presigned upload');
+    }
+    if (typeof expireSeconds !== 'number' || !Number.isSafeInteger(expireSeconds) || expireSeconds <= 0) {
+      throw new FileManagerError('Invalid expire_seconds for presigned upload');
     }
 
-    const request = this.fetchObsCredentials()
-      .then((cred) => {
-        this.cachedCredential = cred;
-        return cred;
-      })
-      .finally(() => {
-        if (this.pendingCredential === request) {
-          this.pendingCredential = undefined;
-        }
-      });
-
-    this.pendingCredential = request;
-    return request;
-  }
-
-  clearCredentialCache(): void {
-    this.cachedCredential = undefined;
-  }
-
-  private async fetchObsCredentials(): Promise<ObsTemporaryCredential> {
     const started = this.nowMs();
     const signal = AbortSignal.timeout(this.timeoutMs);
     const token = signObsCredentialJwt({
@@ -215,7 +189,7 @@ export class FileManagerClient {
 
     let response: Response;
     try {
-      response = await this.fetchImpl(`${this.baseUrl}/v1/file/internal/credential/obs`, {
+      response = await this.fetchImpl(`${this.baseUrl}/v1/file/internal/resource/presigned/url`, {
         method: 'POST',
         redirect: 'error',
         signal,
@@ -225,44 +199,44 @@ export class FileManagerClient {
           token,
           'content-type': 'application/json',
         },
-        body: JSON.stringify({ refresh: true }),
+        body: JSON.stringify({
+          file_sha256: fileSha256,
+          file_name: fileName,
+          expire_seconds: expireSeconds,
+        }),
       });
     } catch (err) {
       if (signal.aborted) {
-        throw new FileManagerError('FileManager OBS credential request timed out');
+        throw new FileManagerError('FileManager presigned upload URL request timed out');
       }
       const msg = err instanceof Error ? err.message : 'network error';
-      throw new FileManagerError(`FileManager OBS credential request failed: ${msg}`);
+      throw new FileManagerError(`FileManager presigned upload URL request failed: ${msg}`);
     }
 
-    const data = await readBoundedJson(response);
-    if (!isRecord(data) || !isRecord(data.credential)) {
-      throw new FileManagerError('FileManager OBS credential response is malformed');
+    const raw = await readBoundedJson(response);
+    const data = isRecord(raw) && !isRecord(raw.upload) && isRecord(raw.data) ? raw.data : raw;
+    if (!isRecord(data) || !isRecord(data.upload)) {
+      throw new FileManagerError('FileManager presigned upload response is malformed');
+    }
+    if (data.upload.method !== 'PUT') {
+      throw new FileManagerError('FileManager presigned upload method must be PUT');
+    }
+    if (!isSafeHttpUrl(data.upload.url)) {
+      throw new FileManagerError('FileManager returned invalid presigned upload URL');
     }
 
-    const { access_key: accessKeyId, security_key: secretAccessKey, security_token: securityToken } = data.credential;
-    if (!isValidCredentialPart(accessKeyId) || !isValidHeaderString(accessKeyId) || !isValidCredentialPart(secretAccessKey)) {
-      throw new FileManagerError('FileManager returned invalid OBS access key pair');
-    }
-    if (securityToken !== undefined && securityToken !== null && (!isValidCredentialPart(securityToken) || !isValidHeaderString(securityToken))) {
-      throw new FileManagerError('FileManager returned invalid OBS security token');
-    }
-
-    const ttlSeconds = data.cache_ttl_seconds;
-    if (typeof ttlSeconds !== 'number' || !Number.isSafeInteger(ttlSeconds) || ttlSeconds <= 0) {
-      throw new FileManagerError('FileManager returned invalid cache_ttl_seconds');
-    }
-
-    const lifetimeMs = Math.min(ttlSeconds, MAX_TTL_SECONDS) * 1000;
-    const expiresAtMs = started + lifetimeMs;
-    const refreshAtMs = started + Math.max(0, lifetimeMs - EARLY_REFRESH_MS);
+    const downloadUrl =
+      isRecord(data.download) && isSafeHttpUrl(data.download.url) ? data.download.url : undefined;
+    const expiresAt =
+      typeof data.upload.expires_at === 'string' && data.upload.expires_at.trim().length > 0
+        ? data.upload.expires_at
+        : undefined;
 
     return {
-      accessKeyId,
-      secretAccessKey,
-      ...(typeof securityToken === 'string' && securityToken.length > 0 ? { sessionToken: securityToken } : {}),
-      expiresAtMs,
-      refreshAtMs,
+      uploadUrl: data.upload.url,
+      ...(downloadUrl ? { downloadUrl } : {}),
+      key: `mcp-files/${this.appId}/${fileSha256}`,
+      ...(expiresAt ? { expiresAt } : {}),
     };
   }
 

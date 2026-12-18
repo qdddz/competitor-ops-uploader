@@ -14,7 +14,6 @@
   "dependencies": {
     "busboy": "^1.6.0",
     "dotenv": "^16.4.7",
-    "esdk-obs-nodejs": "3.26.8",
     "express": "^4.21.2",
     "pg": "^8.13.3",
     "zod": "^3.24.2"

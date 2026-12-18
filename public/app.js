@@ -129,7 +129,7 @@ async function checkConnectivity() {
       'status-fm-detail',
       status.fileManager.ok,
       status.fileManager.ok
-        ? `正常 (${status.fileManager.latencyMs}ms, TTL ${status.fileManager.credentialTtlSeconds}s)`
+        ? `正常 (${status.fileManager.latencyMs}ms, ${status.fileManager.uploadMode === 'presigned' ? '预签名直传' : status.fileManager.uploadMode || '就绪'})`
         : `失败: ${status.fileManager.error || '异常'}`,
     );
     applyChip(

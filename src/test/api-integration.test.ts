@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -8,8 +9,9 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { createApp } from '../app.js';
 import { AdminAuth } from '../lib/auth.js';
-import { FileManagerClient } from '../lib/file-manager.js';
-import type { StorageUploader } from '../lib/obs-client.js';
+import { FileManagerClient, FileManagerError } from '../lib/file-manager.js';
+import { computeFileSha256 } from '../lib/media.js';
+import { ObsStorageError, ObsStorageUploader, type StorageUploader } from '../lib/obs-client.js';
 import { CompetitorRepository, type CompetitorVideoRow, type Queryable } from '../lib/repository.js';
 import { ULID_REGEX } from '../lib/ulid.js';
 
@@ -196,25 +198,33 @@ function makeTestMp4(outPath: string): void {
   );
 }
 
-test('API integration: healthz, UI HTML, ADMIN_PASSWORD auth, upload/OBS-rollback, list, edit, soft-delete', async () => {
+test('API integration: healthz, UI HTML, ADMIN_PASSWORD auth, presigned upload, 502 mapping, list preview, edit, soft-delete', async () => {
   const workDir = await mkdtemp(join(tmpdir(), 'competitor-api-test-'));
   let failTempAccessUrl = false;
+  let injectedUploadError: Error | undefined;
 
   // Mock FileManager HTTP server
   const fmServer = createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => chunks.push(c));
     req.on('end', () => {
-      if (req.url === '/v1/file/internal/credential/obs') {
+      if (req.url === '/v1/file/internal/resource/presigned/url') {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          file_sha256: string;
+          file_name: string;
+          expire_seconds: number;
+        };
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(
           JSON.stringify({
-            credential: {
-              access_key: 'AK_TEST',
-              security_key: 'SK_TEST',
-              security_token: 'ST_TEST',
+            upload: {
+              method: 'PUT',
+              url: `https://obs-presigned.local/mcp-files/test-app/${body.file_sha256}?file=${encodeURIComponent(body.file_name)}&Signature=sig`,
+              expires_at: '2026-12-18T14:00:00Z',
             },
-            cache_ttl_seconds: 300,
+            download: {
+              url: `https://obs-preview.local/mcp-files/test-app/${body.file_sha256}`,
+            },
           }),
         );
         return;
@@ -249,17 +259,23 @@ test('API integration: healthz, UI HTML, ADMIN_PASSWORD auth, upload/OBS-rollbac
   await new Promise<void>((r) => fmServer.listen(0, '127.0.0.1', r));
   const fmPort = (fmServer.address() as AddressInfo).port;
 
-  const uploadedObjects = new Map<string, { contentType: string; size: number }>();
+  const uploadedObjects = new Map<string, { contentType: string; fileName: string; size: number }>();
   const deletedObjects: string[] = [];
   const mockStorage: StorageUploader = {
-    async uploadFile({ key, filePath, contentType }) {
+    async uploadFile({ filePath, fileName, contentType, sha256 }) {
+      if (injectedUploadError) {
+        const err = injectedUploadError;
+        injectedUploadError = undefined;
+        throw err;
+      }
       const buf = await readFile(filePath);
-      uploadedObjects.set(key, { contentType, size: buf.length });
-      return { etag: 'etag-test' };
+      const hash = sha256 ?? (await computeFileSha256(filePath));
+      const key = `mcp-files/test-app/${hash}`;
+      uploadedObjects.set(key, { contentType, fileName, size: buf.length });
+      return { etag: 'etag-test', key };
     },
     async deleteObject(key) {
       deletedObjects.push(key);
-      uploadedObjects.delete(key);
     },
     close() {},
   };
@@ -268,7 +284,7 @@ test('API integration: healthz, UI HTML, ADMIN_PASSWORD auth, upload/OBS-rollbac
   const repository = new CompetitorRepository(pg);
   const fileManager = new FileManagerClient({
     baseUrl: `http://127.0.0.1:${fmPort}`,
-    appId: 'aigc-service',
+    appId: 'test-app',
     appSecret: 'fakeTokenKey',
     userId: 'aigc-service',
     obsBucket: 'test-bucket',
@@ -320,10 +336,16 @@ test('API integration: healthz, UI HTML, ADMIN_PASSWORD auth, upload/OBS-rollbac
 
     const statusRes = await fetch(`${baseUrl}/api/status`, { headers: { cookie: cookieHeader } });
     assert.equal(statusRes.status, 200);
-    const statusJson = (await statusRes.json()) as { ok: boolean; db: { ok: boolean }; fileManager: { ok: boolean }; media: { ok: boolean } };
+    const statusJson = (await statusRes.json()) as {
+      ok: boolean;
+      db: { ok: boolean };
+      fileManager: { ok: boolean; uploadMode?: string };
+      media: { ok: boolean };
+    };
     assert.equal(statusJson.ok, true);
     assert.equal(statusJson.db.ok, true);
     assert.equal(statusJson.fileManager.ok, true);
+    assert.equal(statusJson.fileManager.uploadMode, 'presigned');
     assert.equal(statusJson.media.ok, true);
 
     // 3. Upload real MP4 without cover -> auto cover extracted and uploaded
@@ -354,13 +376,15 @@ test('API integration: healthz, UI HTML, ADMIN_PASSWORD auth, upload/OBS-rollbac
       probe: { coverGenerated: boolean; durationMs: number };
     };
     assert.match(created.item.id, ULID_REGEX);
-    assert.equal(created.item.videoObjectKey, `vgee/competitor/${created.item.id}/v1/video.mp4`);
-    assert.equal(created.item.coverObjectKey, `vgee/competitor/${created.item.id}/v1/cover.jpg`);
+    assert.match(created.item.videoObjectKey, /^mcp-files\/test-app\/[0-9a-f]{64}$/);
+    assert.match(created.item.coverObjectKey, /^mcp-files\/test-app\/[0-9a-f]{64}$/);
     assert.equal(created.probe.coverGenerated, true);
     assert.equal(uploadedObjects.get(created.item.videoObjectKey)?.contentType, 'video/mp4');
+    assert.equal(uploadedObjects.get(created.item.videoObjectKey)?.fileName, 'video.mp4');
     assert.equal(uploadedObjects.get(created.item.coverObjectKey)?.contentType, 'image/jpeg');
+    assert.equal(uploadedObjects.get(created.item.coverObjectKey)?.fileName, 'cover.jpg');
 
-    // 4. Duplicate external_video_id triggers 409 AND rolls back OBS objects
+    // 4. Duplicate external_video_id triggers 409 AND invokes deleteObject cleanup
     const dupForm = new FormData();
     dupForm.set('video', new Blob([mp4Bytes], { type: 'video/mp4' }), 'sample.mp4');
     dupForm.set('title', '重复外部ID测试');
@@ -374,18 +398,72 @@ test('API integration: healthz, UI HTML, ADMIN_PASSWORD auth, upload/OBS-rollbac
     assert.equal(dupRes.status, 409);
     const dupJson = (await dupRes.json()) as { error: string };
     assert.match(dupJson.error, /external_video_id/);
-    assert.equal(deletedObjects.length, 2, 'OBS objects uploaded before PG conflict must be rolled back');
+    assert.equal(deletedObjects.length, 2, 'Uploaded keys before PG conflict should trigger deleteObject');
 
-    // 5. List items with FileManager preview URLs and resilient fallback when FM fails
+    // 4b. FileManagerError and ObsStorageError map to HTTP 502 (not 500)
+    for (const err of [
+      new FileManagerError('FM presigned failed', 503),
+      new ObsStorageError('OBS PUT failed', 403),
+    ]) {
+      injectedUploadError = err;
+      const errForm = new FormData();
+      errForm.set('video', new Blob([mp4Bytes], { type: 'video/mp4' }), 'sample.mp4');
+      errForm.set('title', '502 错误映射测试');
+      errForm.set('platform', 'douyin');
+      const errRes = await fetch(`${baseUrl}/api/competitors`, {
+        method: 'POST',
+        headers: { cookie: cookieHeader },
+        body: errForm,
+      });
+      assert.equal(errRes.status, 502);
+    }
+
+    // 5. List items resolves preview URLs for BOTH mcp-files/ and legacy vgee/competitor/ keys
+    const legacyId = '01JLEGACY00000000000000001';
+    pg.rows.set(legacyId, {
+      id: legacyId,
+      app_id: '__platform__',
+      product_id: null,
+      source_type: 'preset',
+      visibility: 'public',
+      title: '历史预制竞品',
+      video_asset_id: null,
+      cover_asset_id: null,
+      video_object_key: `vgee/competitor/${legacyId}/v1/video.mp4`,
+      cover_object_key: `vgee/competitor/${legacyId}/v1/cover.jpg`,
+      video_sha256: 'b'.repeat(64),
+      video_size_bytes: '1024',
+      duration_seconds: 5,
+      source_url: null,
+      platform: 'douyin',
+      external_video_id: 'legacy-1',
+      sort_order: 200,
+      brand_name: null,
+      model_name: null,
+      reason: null,
+      published_on: null,
+      heat_value: null,
+      views: null,
+      create_user_id: '__platform__',
+      update_user_id: '__platform__',
+      created_at: new Date(),
+      updated_at: new Date(),
+    });
+
     const listRes = await fetch(`${baseUrl}/api/competitors`, { headers: { cookie: cookieHeader } });
     assert.equal(listRes.status, 200);
     const listJson = (await listRes.json()) as {
-      items: Array<{ id: string; videoPreviewUrl: string | null; coverPreviewUrl: string | null }>;
+      items: Array<{ id: string; videoObjectKey: string; videoPreviewUrl: string | null; coverPreviewUrl: string | null }>;
       previewStatus: { ok: boolean };
     };
-    assert.equal(listJson.items.length, 1);
+    assert.equal(listJson.items.length, 2);
     assert.equal(listJson.previewStatus.ok, true);
-    assert.ok(listJson.items[0].videoPreviewUrl?.includes('signed=1'));
+    const newItem = listJson.items.find((i) => i.id === created.item.id)!;
+    const legacyItem = listJson.items.find((i) => i.id === legacyId)!;
+    assert.ok(newItem.videoPreviewUrl?.includes('mcp-files/test-app/'));
+    assert.ok(newItem.coverPreviewUrl?.includes('mcp-files/test-app/'));
+    assert.ok(legacyItem.videoPreviewUrl?.includes(`vgee/competitor/${legacyId}/v1/video.mp4`));
+    assert.ok(legacyItem.coverPreviewUrl?.includes(`vgee/competitor/${legacyId}/v1/cover.jpg`));
 
     failTempAccessUrl = true;
     const degradedListRes = await fetch(`${baseUrl}/api/competitors`, { headers: { cookie: cookieHeader } });
@@ -394,7 +472,7 @@ test('API integration: healthz, UI HTML, ADMIN_PASSWORD auth, upload/OBS-rollbac
       items: Array<{ id: string; videoPreviewUrl: string | null }>;
       previewStatus: { ok: boolean; error?: string };
     };
-    assert.equal(degradedJson.items.length, 1);
+    assert.equal(degradedJson.items.length, 2);
     assert.equal(degradedJson.items[0].videoPreviewUrl, null);
     assert.equal(degradedJson.previewStatus.ok, false);
 
@@ -425,6 +503,165 @@ test('API integration: healthz, UI HTML, ADMIN_PASSWORD auth, upload/OBS-rollbac
     if (apiServer) {
       await new Promise<void>((r) => apiServer!.close(() => r()));
     }
+    await new Promise<void>((r) => fmServer.close(() => r()));
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('ObsStorageUploader streams files via presigned PUT URL, redacts errors, and makes deleteObject a no-op', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'competitor-obs-put-test-'));
+  const receivedPuts: Array<{
+    url: string;
+    method: string | undefined;
+    contentType: string | undefined;
+    contentLength: string | undefined;
+    sha256: string;
+    byteLength: number;
+  }> = [];
+  let forcePutStatus = 200;
+
+  const obsServer = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      if (forcePutStatus !== 200) {
+        res.writeHead(forcePutStatus, { 'content-type': 'text/plain' });
+        res.end(`Forbidden for https://secret-bucket.obs.local/put?AccessKeyId=AK123&Signature=SIG456`);
+        return;
+      }
+      const buf = Buffer.concat(chunks);
+      const sha256 = createHash('sha256').update(buf).digest('hex');
+      receivedPuts.push({
+        url: req.url ?? '',
+        method: req.method,
+        contentType: req.headers['content-type'],
+        contentLength: req.headers['content-length'],
+        sha256,
+        byteLength: buf.length,
+      });
+      res.writeHead(200, { etag: `"etag-${sha256.slice(0, 8)}"` });
+      res.end();
+    });
+  });
+
+  await new Promise<void>((r) => obsServer.listen(0, '127.0.0.1', r));
+  const obsPort = (obsServer.address() as AddressInfo).port;
+
+  const fmRequests: Array<{ file_sha256: string; file_name: string }> = [];
+  const fmServer = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      if (req.url === '/v1/file/internal/resource/presigned/url') {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          file_sha256: string;
+          file_name: string;
+        };
+        fmRequests.push(body);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            upload: {
+              method: 'PUT',
+              url: `http://127.0.0.1:${obsPort}/mcp-files/test-app/${body.file_sha256}?file=${encodeURIComponent(body.file_name)}&Signature=secret-sig`,
+              expires_at: '2026-12-18T14:00:00Z',
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+
+  await new Promise<void>((r) => fmServer.listen(0, '127.0.0.1', r));
+  const fmPort = (fmServer.address() as AddressInfo).port;
+
+  try {
+    const fileManager = new FileManagerClient({
+      baseUrl: `http://127.0.0.1:${fmPort}`,
+      appId: 'test-app',
+      appSecret: 'fakeTokenKey',
+      userId: 'aigc-service',
+      obsBucket: 'test-bucket',
+    });
+
+    const uploader = new ObsStorageUploader({
+      timeoutSeconds: 10,
+      requestUploadUrl: (sha256, fileName) => fileManager.requestUploadUrl(sha256, fileName),
+    });
+
+    const videoPath = join(workDir, 'video.mp4');
+    const videoBytes = Buffer.from('fake-mp4-stream-payload-0123456789');
+    const videoSha = createHash('sha256').update(videoBytes).digest('hex');
+    await writeFile(videoPath, videoBytes);
+
+    // 1. Precomputed sha256 upload
+    const videoResult = await uploader.uploadFile({
+      filePath: videoPath,
+      fileName: 'video.mp4',
+      contentType: 'video/mp4',
+      sha256: videoSha,
+    });
+    assert.equal(videoResult.key, `mcp-files/test-app/${videoSha}`);
+    assert.equal(videoResult.etag, `"etag-${videoSha.slice(0, 8)}"`);
+
+    // 2. Streaming SHA-256 computed automatically when sha256 omitted (cover flow)
+    const coverPath = join(workDir, 'cover.png');
+    const coverBytes = Buffer.from('fake-png-bytes-abcdef');
+    const coverSha = createHash('sha256').update(coverBytes).digest('hex');
+    await writeFile(coverPath, coverBytes);
+
+    const coverResult = await uploader.uploadFile({
+      filePath: coverPath,
+      fileName: 'cover.png',
+      contentType: 'image/png',
+    });
+    assert.equal(coverResult.key, `mcp-files/test-app/${coverSha}`);
+    assert.equal(coverResult.etag, `"etag-${coverSha.slice(0, 8)}"`);
+
+    assert.deepEqual(fmRequests, [
+      { file_sha256: videoSha, file_name: 'video.mp4', expire_seconds: 3600 },
+      { file_sha256: coverSha, file_name: 'cover.png', expire_seconds: 3600 },
+    ]);
+
+    assert.equal(receivedPuts.length, 2);
+    assert.equal(receivedPuts[0].method, 'PUT');
+    assert.equal(receivedPuts[0].contentType, 'video/mp4');
+    assert.equal(receivedPuts[0].contentLength, String(videoBytes.length));
+    assert.equal(receivedPuts[0].sha256, videoSha);
+
+    assert.equal(receivedPuts[1].method, 'PUT');
+    assert.equal(receivedPuts[1].contentType, 'image/png');
+    assert.equal(receivedPuts[1].contentLength, String(coverBytes.length));
+    assert.equal(receivedPuts[1].sha256, coverSha);
+
+    // 3. Non-2xx PUT throws ObsStorageError with statusCode and redacts presigned URL/secrets
+    forcePutStatus = 403;
+    await assert.rejects(
+      () =>
+        uploader.uploadFile({
+          filePath: coverPath,
+          fileName: 'cover.png',
+          contentType: 'image/png',
+          sha256: coverSha,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof ObsStorageError);
+        assert.equal(err.statusCode, 403);
+        assert.equal(err.message.includes('AK123'), false);
+        assert.equal(err.message.includes('SIG456'), false);
+        assert.equal(err.message.includes('secret-bucket.obs.local'), false);
+        assert.match(err.message, /\[redacted-url\]/);
+        return true;
+      },
+    );
+
+    // 4. deleteObject is a no-op and close does not throw
+    await uploader.deleteObject(`mcp-files/test-app/${videoSha}`);
+    uploader.close();
+  } finally {
+    await new Promise<void>((r) => obsServer.close(() => r()));
     await new Promise<void>((r) => fmServer.close(() => r()));
     await rm(workDir, { recursive: true, force: true });
   }

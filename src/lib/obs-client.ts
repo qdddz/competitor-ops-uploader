@@ -1,40 +1,19 @@
-import { createRequire } from 'node:module';
+import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
-import type { ObsTemporaryCredential } from './file-manager.js';
-
-interface ObsCallbackResult {
-  CommonMsg: {
-    Status: number;
-    Code?: string;
-    Message?: string;
-    RequestId?: string;
-  };
-  InterfaceResult?: {
-    ETag?: string;
-  };
-}
-
-interface ObsSdkInstance {
-  util: { server?: string; signatureContext?: { signature: string } };
-  putObject: (params: Record<string, unknown>, cb: (err: Error | null, res?: ObsCallbackResult) => void) => void;
-  deleteObject: (params: Record<string, unknown>, cb: (err: Error | null, res?: ObsCallbackResult) => void) => void;
-  refresh: (accessKeyId: string, secretAccessKey: string, securityToken: string | null) => void;
-  close: () => void;
-}
-
-type ObsConstructor = new (config: Record<string, unknown>) => ObsSdkInstance;
-
-const require = createRequire(import.meta.url);
-const ObsClientCtor = require('esdk-obs-nodejs') as ObsConstructor;
+import type { PresignedUploadTarget } from './file-manager.js';
+import { computeFileSha256 } from './media.js';
 
 export interface ObsUploaderConfig {
-  endpoint: string;
-  bucket: string;
-  region: string;
-  pathStyle: boolean;
-  caBundle?: string;
   timeoutSeconds?: number;
-  getCredentials: () => Promise<ObsTemporaryCredential>;
+  fetchImpl?: typeof fetch;
+  requestUploadUrl: (fileSha256: string, fileName: string) => Promise<PresignedUploadTarget>;
+}
+
+export interface StorageUploadFileParams {
+  filePath: string;
+  fileName: string;
+  contentType: string;
+  sha256?: string;
 }
 
 export class ObsStorageError extends Error {
@@ -48,7 +27,7 @@ function redactObsText(value: string): string {
   return value
     .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/giu, '[redacted-url]')
     .replace(
-      /\b(?:authorization|x-amz-security-token|security[_-]?token|access[_-]?key(?:[_-]?id)?|secret(?:[_-]?access)?[_-]?key|signature|credential)\b\s*[:=]\s*\S+/giu,
+      /\b(?:authorization|x-amz-security-token|x-obs-security-token|security[_-]?token|access[_-]?key(?:[_-]?id)?|awsaccesskeyid|secret(?:[_-]?access)?[_-]?key|signature|credential)\b\s*[:=]\s*\S+/giu,
       '[redacted-secret]',
     )
     .replace(/[\x00-\x1f\x7f]/g, ' ')
@@ -56,100 +35,77 @@ function redactObsText(value: string): string {
     .slice(0, 500);
 }
 
+async function readBoundedErrorText(response: Response, limit = 2048): Promise<string> {
+  try {
+    const text = await response.text();
+    return text.slice(0, limit);
+  } catch {
+    return '';
+  }
+}
+
 export interface StorageUploader {
-  uploadFile(params: { key: string; filePath: string; contentType: string }): Promise<{ etag?: string }>;
+  uploadFile(params: StorageUploadFileParams): Promise<{ etag?: string; key: string }>;
   deleteObject(key: string): Promise<void>;
   close(): void;
 }
 
 export class ObsStorageUploader implements StorageUploader {
-  private sdk?: ObsSdkInstance;
+  private readonly fetchImpl: typeof fetch;
 
-  constructor(private readonly config: ObsUploaderConfig) {}
-
-  private ensureSdk(cred: ObsTemporaryCredential): ObsSdkInstance {
-    if (!this.sdk) {
-      this.sdk = new ObsClientCtor({
-        access_key_id: cred.accessKeyId,
-        secret_access_key: cred.secretAccessKey,
-        security_token: cred.sessionToken,
-        server: this.config.endpoint,
-        region: this.config.region,
-        path_style: this.config.pathStyle,
-        signature: 'v2',
-        is_signature_negotiation: false,
-        ssl_verify: this.config.caBundle ?? true,
-        max_retry_count: 0,
-        timeout: this.config.timeoutSeconds ?? 120,
-      });
-    } else {
-      this.sdk.refresh(cred.accessKeyId, cred.secretAccessKey, cred.sessionToken ?? null);
-    }
-    return this.sdk;
+  constructor(private readonly config: ObsUploaderConfig) {
+    this.fetchImpl = config.fetchImpl ?? fetch;
   }
 
-  async uploadFile(params: { key: string; filePath: string; contentType: string }): Promise<{ etag?: string }> {
+  async uploadFile(params: StorageUploadFileParams): Promise<{ etag?: string; key: string }> {
     const fileStats = await stat(params.filePath);
-    const cred = await this.config.getCredentials();
-    const sdk = this.ensureSdk(cred);
+    const sha256 = params.sha256 ?? (await computeFileSha256(params.filePath));
+    const target = await this.config.requestUploadUrl(sha256, params.fileName);
 
-    return new Promise((resolve, reject) => {
-      sdk.putObject(
-        {
-          Bucket: this.config.bucket,
-          Key: params.key,
-          SourceFile: params.filePath,
-          ContentLength: fileStats.size,
-          ContentType: params.contentType,
-        },
-        (err, result) => {
-          if (err || !result) {
-            const msg = err ? redactObsText(err.message) : 'empty OBS response';
-            reject(new ObsStorageError(`OBS 上传失败: ${msg}`));
-            return;
-          }
-          const { Status, Code, Message } = result.CommonMsg;
-          if (!Number.isFinite(Status) || Status < 200 || Status >= 300 || Code) {
-            const detail = Message ? `: ${redactObsText(Message)}` : '';
-            reject(new ObsStorageError(`OBS 上传失败 (${Code ?? `HTTP ${Status}`})${detail}`, Status, Code));
-            return;
-          }
-          resolve({ etag: result.InterfaceResult?.ETag });
-        },
-      );
-    });
+    const signal = AbortSignal.timeout((this.config.timeoutSeconds ?? 120) * 1000);
+    const stream = createReadStream(params.filePath);
+
+    const requestInit: RequestInit & { duplex: 'half' } = {
+      method: 'PUT',
+      duplex: 'half',
+      signal,
+      headers: {
+        'content-type': params.contentType,
+        'content-length': String(fileStats.size),
+      },
+      body: stream as unknown as BodyInit,
+    };
+
+    let response: Response;
+    try {
+      response = await this.fetchImpl(target.uploadUrl, requestInit);
+    } catch (err) {
+      stream.destroy();
+      if (signal.aborted) {
+        throw new ObsStorageError('OBS 上传超时');
+      }
+      const msg = err instanceof Error ? redactObsText(err.message) : 'network error';
+      throw new ObsStorageError(`OBS 上传失败: ${msg}`);
+    }
+
+    if (response.status < 200 || response.status >= 300) {
+      const bodyText = await readBoundedErrorText(response);
+      const redacted = redactObsText(bodyText);
+      const detail = redacted ? `: ${redacted}` : '';
+      throw new ObsStorageError(`OBS 上传失败 (HTTP ${response.status})${detail}`, response.status);
+    }
+
+    await response.body?.cancel().catch(() => undefined);
+    const etag = response.headers.get('etag') ?? undefined;
+    return {
+      ...(etag ? { etag } : {}),
+      key: target.key,
+    };
   }
 
   async deleteObject(key: string): Promise<void> {
-    const cred = await this.config.getCredentials();
-    const sdk = this.ensureSdk(cred);
-
-    return new Promise((resolve, reject) => {
-      sdk.deleteObject(
-        {
-          Bucket: this.config.bucket,
-          Key: key,
-        },
-        (err, result) => {
-          if (err || !result) {
-            const msg = err ? redactObsText(err.message) : 'empty OBS response';
-            reject(new ObsStorageError(`OBS 删除失败: ${msg}`));
-            return;
-          }
-          const { Status, Code, Message } = result.CommonMsg;
-          if ((!Number.isFinite(Status) || Status < 200 || Status >= 300 || Code) && Status !== 404) {
-            const detail = Message ? `: ${redactObsText(Message)}` : '';
-            reject(new ObsStorageError(`OBS 删除失败 (${Code ?? `HTTP ${Status}`})${detail}`, Status, Code));
-            return;
-          }
-          resolve();
-        },
-      );
-    });
+    console.warn(`[obs-client] skip deleteObject for content-addressed key: ${redactObsText(key)}`);
   }
 
-  close(): void {
-    this.sdk?.close();
-    this.sdk = undefined;
-  }
+  close(): void {}
 }

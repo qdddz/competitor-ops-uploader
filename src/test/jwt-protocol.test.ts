@@ -4,6 +4,7 @@ import test from 'node:test';
 import { ConfigError, decodeBase64Secret, loadConfig } from '../config.js';
 import {
   FileManagerClient,
+  FileManagerError,
   signObsCredentialJwt,
   signTempAccessUrlJwt,
 } from '../lib/file-manager.js';
@@ -95,56 +96,121 @@ test('Dual JWT protocols differ on sub claim (object vs JSON string) for both sh
   }
 });
 
-test('FileManagerClient caches OBS credentials with 30s early expiry and deduplicates concurrent calls', async () => {
-  let now = 1_000_000;
-  let calls = 0;
+test('FileManagerClient.requestUploadUrl sends object-sub JWT, validates inputs/response, and returns mcp-files key', async () => {
+  const sampleSha = 'a'.repeat(64);
+  let capturedBody: Record<string, unknown> | undefined;
+  let capturedHeaders: Record<string, string> | undefined;
 
   const client = new FileManagerClient({
     baseUrl: 'http://inner-elb:5010',
     appId: 'aigc-service',
     appSecret: 'fakeTokenKey',
-    userId: 'aigc-service',
+    userId: 'ops-user',
     obsBucket: 'test-bucket',
-    nowMs: () => now,
+    nowMs: () => 1766020000123,
     fetchImpl: async (input, init) => {
-      calls += 1;
-      assert.equal(String(input), 'http://inner-elb:5010/v1/file/internal/credential/obs');
+      assert.equal(String(input), 'http://inner-elb:5010/v1/file/internal/resource/presigned/url');
+      assert.equal(init?.method, 'POST');
       assert.equal(init?.redirect, 'error');
-      assert.equal(init?.body, JSON.stringify({ refresh: true }));
-      const headers = init?.headers as Record<string, string>;
-      verifyJwt(headers.token, 'fakeTokenKey');
-      await new Promise((r) => setTimeout(r, 15));
+      capturedHeaders = init?.headers as Record<string, string>;
+      capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+
+      const payload = verifyJwt(capturedHeaders.token, 'fakeTokenKey');
+      assert.deepEqual(payload.sub, {
+        userId: 'ops-user',
+        appId: 'aigc-service',
+        authType: 2,
+      });
+      assert.equal(payload.iat, 1766020000123);
+
       return new Response(
         JSON.stringify({
-          credential: {
-            access_key: `AK_${calls}`,
-            security_key: `SK_${calls}`,
-            security_token: `ST_${calls}`,
+          upload: {
+            method: 'PUT',
+            url: `https://obs.example.com/mcp-files/aigc-service/${sampleSha}?Signature=abc`,
+            expires_at: '2026-12-18T14:00:00Z',
           },
-          cache_ttl_seconds: 60,
+          download: {
+            url: `https://obs.example.com/download/mcp-files/aigc-service/${sampleSha}`,
+          },
         }),
         { status: 200, headers: { 'content-type': 'application/json' } },
       );
     },
   });
 
-  // Concurrent callers share one upstream request
-  const [c1, c2] = await Promise.all([client.getObsCredentials(), client.getObsCredentials()]);
-  assert.equal(calls, 1);
-  assert.equal(c1.accessKeyId, 'AK_1');
-  assert.equal(c2.accessKeyId, 'AK_1');
+  const target = await client.requestUploadUrl(sampleSha, 'video.mp4', 1800);
+  assert.deepEqual(capturedBody, {
+    file_sha256: sampleSha,
+    file_name: 'video.mp4',
+    expire_seconds: 1800,
+  });
+  assert.equal(capturedHeaders?.appId, 'aigc-service');
+  assert.equal(capturedHeaders?.userId, 'ops-user');
+  assert.deepEqual(target, {
+    uploadUrl: `https://obs.example.com/mcp-files/aigc-service/${sampleSha}?Signature=abc`,
+    downloadUrl: `https://obs.example.com/download/mcp-files/aigc-service/${sampleSha}`,
+    key: `mcp-files/aigc-service/${sampleSha}`,
+    expiresAt: '2026-12-18T14:00:00Z',
+  });
 
-  // Within 30s window (TTL=60s, refreshAt = +30s), cache is reused
-  now += 29_000;
-  const c3 = await client.getObsCredentials();
-  assert.equal(calls, 1);
-  assert.equal(c3.accessKeyId, 'AK_1');
+  // Validation errors for sha256 and fileName
+  await assert.rejects(() => client.requestUploadUrl('not-sha256', 'video.mp4'), FileManagerError);
+  await assert.rejects(() => client.requestUploadUrl('A'.repeat(64), 'video.mp4'), FileManagerError);
+  await assert.rejects(() => client.requestUploadUrl(sampleSha, ''), FileManagerError);
+  await assert.rejects(() => client.requestUploadUrl(sampleSha, '   '), FileManagerError);
+  await assert.rejects(() => client.requestUploadUrl(sampleSha, 'sub/video.mp4'), FileManagerError);
+  await assert.rejects(() => client.requestUploadUrl(sampleSha, 'sub\\video.mp4'), FileManagerError);
+  await assert.rejects(() => client.requestUploadUrl(sampleSha, '../video.mp4'), FileManagerError);
+  await assert.rejects(() => client.requestUploadUrl(sampleSha, 'a'.repeat(256)), FileManagerError);
 
-  // At +30s (30s before TTL expiry), cache refreshes
-  now += 1_000;
-  const c4 = await client.getObsCredentials();
-  assert.equal(calls, 2);
-  assert.equal(c4.accessKeyId, 'AK_2');
+  // Rejects non-PUT upload method
+  const nonPutClient = new FileManagerClient({
+    baseUrl: 'http://inner-elb:5010',
+    appId: 'aigc-service',
+    appSecret: 'fakeTokenKey',
+    userId: 'ops-user',
+    obsBucket: 'test-bucket',
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          upload: { method: 'POST', url: 'https://obs.example.com/upload' },
+        }),
+        { status: 200 },
+      ),
+  });
+  await assert.rejects(() => nonPutClient.requestUploadUrl(sampleSha, 'video.mp4'), FileManagerError);
+
+  // Rejects unsafe upload URL
+  const unsafeUrlClient = new FileManagerClient({
+    baseUrl: 'http://inner-elb:5010',
+    appId: 'aigc-service',
+    appSecret: 'fakeTokenKey',
+    userId: 'ops-user',
+    obsBucket: 'test-bucket',
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          upload: { method: 'PUT', url: 'ftp://obs.example.com/upload' },
+        }),
+        { status: 200 },
+      ),
+  });
+  await assert.rejects(() => unsafeUrlClient.requestUploadUrl(sampleSha, 'video.mp4'), FileManagerError);
+
+  // Propagates HTTP error status
+  const errorClient = new FileManagerClient({
+    baseUrl: 'http://inner-elb:5010',
+    appId: 'aigc-service',
+    appSecret: 'fakeTokenKey',
+    userId: 'ops-user',
+    obsBucket: 'test-bucket',
+    fetchImpl: async () => new Response('upstream error', { status: 503 }),
+  });
+  await assert.rejects(
+    () => errorClient.requestUploadUrl(sampleSha, 'video.mp4'),
+    (err: unknown) => err instanceof FileManagerError && err.statusCode === 503,
+  );
 });
 
 test('FileManagerClient batch temp-access-url falls back to single-key endpoint and never throws', async () => {

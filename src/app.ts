@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import Busboy from 'busboy';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import { AdminAuth, SESSION_COOKIE_NAME } from './lib/auth.js';
-import type { FileManagerClient } from './lib/file-manager.js';
+import { FileManagerError, type FileManagerClient } from './lib/file-manager.js';
 import {
   MAX_COVER_BYTES,
   MAX_VIDEO_BYTES,
@@ -30,7 +30,7 @@ import {
 
 export interface AppDependencies {
   repository: Pick<CompetitorRepository, 'ping' | 'listPresets' | 'createPreset' | 'updatePreset' | 'softDeletePreset'>;
-  fileManager: Pick<FileManagerClient, 'getObsCredentials' | 'resolveTempAccessUrls'>;
+  fileManager: Pick<FileManagerClient, 'requestUploadUrl' | 'resolveTempAccessUrls'>;
   storage: Pick<StorageUploader, 'uploadFile' | 'deleteObject'>;
   auth: AdminAuth;
   publicDir?: string;
@@ -180,7 +180,9 @@ function parseMultipartUpload(req: Request, tempDir: string): Promise<ParsedMult
 }
 
 function isManagedObjectKey(key: string | null): key is string {
-  return typeof key === 'string' && key.startsWith('vgee/competitor/');
+  if (typeof key !== 'string' || key.length === 0) return false;
+  if (key.includes('..') || /\p{Cc}/u.test(key)) return false;
+  return key.startsWith('vgee/competitor/') || key.startsWith('mcp-files/');
 }
 
 function resolveItemPreviewUrl(key: string | null, signedUrls: Map<string, string>): string | null {
@@ -248,18 +250,17 @@ export function createApp(deps: AppDependencies): Express {
       (async () => {
         const started = performance.now();
         try {
-          const cred = await deps.fileManager.getObsCredentials(true);
-          const ttlSeconds = Math.max(0, Math.round((cred.expiresAtMs - Date.now()) / 1000));
+          await deps.fileManager.requestUploadUrl('0'.repeat(64), 'probe.mp4');
           return {
             ok: true,
             latencyMs: Math.round(performance.now() - started),
-            credentialTtlSeconds: ttlSeconds,
+            uploadMode: 'presigned' as const,
           };
         } catch (err) {
           return {
             ok: false,
             latencyMs: Math.round(performance.now() - started),
-            error: err instanceof Error ? err.message : 'FileManager 临时凭据获取失败',
+            error: err instanceof Error ? err.message : 'FileManager 预签名上传地址获取失败',
           };
         }
       })(),
@@ -324,32 +325,31 @@ export function createApp(deps: AppDependencies): Express {
         : await extractCover(probed.filePath, probed.durationMs, tempDir);
 
       const id = generateUlid();
-      const videoObjectKey = `vgee/competitor/${id}/v1/video.mp4`;
-      const coverObjectKey = `vgee/competitor/${id}/v1/cover.${cover.ext}`;
       const externalVideoId = metadata.externalVideoId ?? id;
 
       try {
-        await deps.storage.uploadFile({
-          key: videoObjectKey,
+        const videoUpload = await deps.storage.uploadFile({
           filePath: probed.filePath,
           contentType: 'video/mp4',
+          fileName: 'video.mp4',
+          sha256: probed.sha256,
         });
-        uploadedKeys.push(videoObjectKey);
+        uploadedKeys.push(videoUpload.key);
 
-        await deps.storage.uploadFile({
-          key: coverObjectKey,
+        const coverUpload = await deps.storage.uploadFile({
           filePath: cover.filePath,
           contentType: cover.contentType,
+          fileName: `cover.${cover.ext}`,
         });
-        uploadedKeys.push(coverObjectKey);
+        uploadedKeys.push(coverUpload.key);
 
         const item = await deps.repository.createPreset({
           id,
           title: metadata.title,
           platform: metadata.platform,
           externalVideoId,
-          videoObjectKey,
-          coverObjectKey,
+          videoObjectKey: videoUpload.key,
+          coverObjectKey: coverUpload.key,
           videoSha256: probed.sha256,
           videoSizeBytes: probed.sizeBytes,
           durationSeconds: probed.durationSeconds,
@@ -435,7 +435,7 @@ export function createApp(deps: AppDependencies): Express {
       res.status(404).json({ error: err.message });
       return;
     }
-    if (err instanceof ObsStorageError) {
+    if (err instanceof ObsStorageError || err instanceof FileManagerError) {
       res.status(502).json({ error: err.message });
       return;
     }
