@@ -198,6 +198,11 @@
             <p class="muted">按 <code>COALESCE(heat_value, -1) DESC, sort_order ASC, id ASC</code> 排序，与线上展示逻辑一致。</p>
           </div>
           <div class="list-controls">
+            <div id="status-tabs" class="status-tabs" role="tablist" aria-label="按状态筛选">
+              <button type="button" class="status-tab active" data-status="active">上架中</button>
+              <button type="button" class="status-tab" data-status="archived">已下架</button>
+              <button type="button" class="status-tab" data-status="all">全部</button>
+            </div>
             <input id="search-input" type="search" placeholder="筛选标题 / 品牌 / 型号..." />
             <select id="filter-platform" aria-label="按平台筛选">
               <option value="">全部平台</option>
@@ -210,6 +215,7 @@
           </div>
         </div>
 
+        <div id="list-toast" class="alert alert-success hidden" role="status"></div>
         <div id="preview-warning" class="alert alert-warn hidden"></div>
         <div id="list-error" class="alert alert-error hidden"></div>
         <div id="competitor-list" class="competitor-list"></div>
@@ -314,7 +320,47 @@
         <div id="delete-error" class="alert alert-error hidden"></div>
         <div class="modal-foot">
           <button type="button" class="btn btn-ghost" data-close-modal="delete-modal">取消</button>
-          <button type="button" id="confirm-delete-btn" class="btn btn-danger">确认下架</button>
+          <button type="button" id="confirm-delete-btn" class="btn btn-secondary">确认下架</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- 重置拆解确认弹窗 -->
+  <dialog id="reset-modal" class="modal">
+    <div class="modal-card modal-narrow">
+      <div class="modal-head">
+        <h3>确认重置拆解状态？</h3>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="reset-modal">关闭</button>
+      </div>
+      <div class="modal-body form-stack">
+        <p id="reset-confirm-text" class="muted"></p>
+        <p class="muted">将为该记录生成新的 ULID 主键以绕过旧拆解缓存，无需重新上传视频（若原 <code>external_video_id</code> 与旧 ID 相同也会同步更新）。</p>
+        <input type="hidden" id="reset-id" />
+        <div id="reset-error" class="alert alert-error hidden"></div>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" data-close-modal="reset-modal">取消</button>
+          <button type="button" id="confirm-reset-btn" class="btn btn-primary">确认重置拆解</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- 二次确认彻底物理删除弹窗 -->
+  <dialog id="hard-delete-modal" class="modal">
+    <div class="modal-card modal-narrow">
+      <div class="modal-head">
+        <h3>确认彻底删除该记录？</h3>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="hard-delete-modal">关闭</button>
+      </div>
+      <div class="modal-body form-stack">
+        <p id="hard-delete-confirm-text" class="muted"></p>
+        <div class="alert alert-error">物理删除数据库记录且不可恢复，不影响 OBS 共享对象。</div>
+        <input type="hidden" id="hard-delete-id" />
+        <div id="hard-delete-error" class="alert alert-error hidden"></div>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" data-close-modal="hard-delete-modal">取消</button>
+          <button type="button" id="confirm-hard-delete-btn" class="btn btn-danger">确认彻底删除</button>
         </div>
       </div>
     </div>

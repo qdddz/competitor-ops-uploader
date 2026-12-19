@@ -88,7 +88,7 @@ class InMemoryPgDouble implements Queryable {
 
       for (const existing of this.rows.values()) {
         if (
-          existing.deleted_at === undefined &&
+          existing.deleted_at == null &&
           existing.app_id === appId &&
           existing.platform === platform &&
           existing.external_video_id === externalVideoId
@@ -127,15 +127,31 @@ class InMemoryPgDouble implements Queryable {
         update_user_id: actor,
         created_at: now,
         updated_at: now,
+        deleted_at: null,
       };
       this.rows.set(id, row);
       return { rows: [row as unknown as T], rowCount: 1 };
     }
 
     if (normalized.startsWith('SELECT id, app_id,')) {
+      const onlyActive = normalized.includes('deleted_at IS NULL');
+      const onlyArchived = normalized.includes('deleted_at IS NOT NULL') && !normalized.includes('ORDER BY (deleted_at IS NOT NULL)');
+      const archivedOnly =
+        normalized.includes('WHERE ') &&
+        normalized.split('ORDER BY')[0].includes('deleted_at IS NOT NULL');
+
       const list = [...this.rows.values()]
-        .filter((r) => r.deleted_at === undefined)
+        .filter((r) => {
+          if (onlyActive) return r.deleted_at == null;
+          if (archivedOnly || onlyArchived) return r.deleted_at != null;
+          return true;
+        })
         .sort((a, b) => {
+          if (normalized.includes('(deleted_at IS NOT NULL) ASC')) {
+            const ad = a.deleted_at != null ? 1 : 0;
+            const bd = b.deleted_at != null ? 1 : 0;
+            if (ad !== bd) return ad - bd;
+          }
           const ah = a.heat_value === null ? -1 : Number(a.heat_value);
           const bh = b.heat_value === null ? -1 : Number(b.heat_value);
           if (bh !== ah) return bh - ah;
@@ -150,7 +166,7 @@ class InMemoryPgDouble implements Queryable {
       assert.equal(appId, '__platform__');
       assert.equal(actor, '__platform__');
       const row = this.rows.get(id);
-      if (!row || row.deleted_at !== undefined) {
+      if (!row || row.deleted_at != null) {
         return { rows: [], rowCount: 0 };
       }
       row.deleted_at = new Date();
@@ -159,10 +175,76 @@ class InMemoryPgDouble implements Queryable {
       return { rows: [{ id } as unknown as T], rowCount: 1 };
     }
 
+    if (normalized.startsWith('UPDATE t_competitor_video SET id = $2')) {
+      const [id, newId, appId, actor] = values as [string, string, string, string];
+      assert.equal(appId, '__platform__');
+      assert.equal(actor, '__platform__');
+      const row = this.rows.get(id);
+      if (!row || row.deleted_at != null) {
+        return { rows: [], rowCount: 0 };
+      }
+      const nextExternalId = row.external_video_id === id ? newId : row.external_video_id;
+      for (const existing of this.rows.values()) {
+        if (
+          existing.id !== id &&
+          existing.deleted_at == null &&
+          existing.app_id === row.app_id &&
+          existing.platform === row.platform &&
+          existing.external_video_id === nextExternalId
+        ) {
+          throw Object.assign(new Error('duplicate key value violates unique constraint'), { code: '23505' });
+        }
+      }
+      this.rows.delete(id);
+      row.id = newId;
+      row.external_video_id = nextExternalId;
+      row.update_user_id = actor;
+      row.updated_at = new Date();
+      this.rows.set(newId, row);
+      return { rows: [row as unknown as T], rowCount: 1 };
+    }
+
+    if (normalized.startsWith('UPDATE t_competitor_video SET deleted_at = NULL')) {
+      const [id, appId, actor] = values as [string, string, string];
+      assert.equal(appId, '__platform__');
+      assert.equal(actor, '__platform__');
+      const row = this.rows.get(id);
+      if (!row || row.deleted_at == null) {
+        return { rows: [], rowCount: 0 };
+      }
+      for (const existing of this.rows.values()) {
+        if (
+          existing.id !== id &&
+          existing.deleted_at == null &&
+          existing.app_id === row.app_id &&
+          existing.platform === row.platform &&
+          existing.external_video_id === row.external_video_id
+        ) {
+          throw Object.assign(new Error('duplicate key value violates unique constraint'), { code: '23505' });
+        }
+      }
+      row.deleted_at = null;
+      row.delete_user_id = null;
+      row.update_user_id = actor;
+      row.updated_at = new Date();
+      return { rows: [row as unknown as T], rowCount: 1 };
+    }
+
+    if (normalized.startsWith('DELETE FROM t_competitor_video')) {
+      const [id, appId] = values as [string, string];
+      assert.equal(appId, '__platform__');
+      const row = this.rows.get(id);
+      if (!row || row.app_id !== appId || row.source_type !== 'preset' || row.visibility !== 'public') {
+        return { rows: [], rowCount: 0 };
+      }
+      this.rows.delete(id);
+      return { rows: [{ id } as unknown as T], rowCount: 1 };
+    }
+
     if (normalized.startsWith('UPDATE t_competitor_video SET')) {
       const id = values[0] as string;
       const row = this.rows.get(id);
-      if (!row || row.deleted_at !== undefined) {
+      if (!row || row.deleted_at != null) {
         return { rows: [], rowCount: 0 };
       }
       if (normalized.includes('title = $3')) {
@@ -847,9 +929,312 @@ test('API integration (sub-path BASE_PATH=/poc-uploader): relative redirect, sta
       headers: { cookie: cookieHeader },
     });
     assert.equal(deleteRes.status, 200);
-    const deleteJson = (await deleteRes.json()) as { ok: boolean; id: string };
+    const deleteJson = (await deleteRes.json()) as { ok: boolean; id: string; deleted: boolean; mode: string };
     assert.equal(deleteJson.ok, true);
     assert.equal(deleteJson.id, created.item.id);
+    assert.equal(deleteJson.deleted, true);
+    assert.equal(deleteJson.mode, 'soft');
+
+    // 6. Sub-path archived list, restore, reset-analysis, and permanent hard delete
+    const archivedRes = await fetch(`${origin}/poc-uploader/api/competitors?status=archived`, {
+      headers: { cookie: cookieHeader },
+    });
+    assert.equal(archivedRes.status, 200);
+    const archivedJson = (await archivedRes.json()) as {
+      items: Array<{ id: string; deletedAt: string | null }>;
+    };
+    assert.equal(archivedJson.items.length, 1);
+    assert.equal(archivedJson.items[0].id, created.item.id);
+    assert.ok(archivedJson.items[0].deletedAt);
+
+    const restoreRes = await fetch(`${origin}/poc-uploader/api/competitors/${created.item.id}/restore`, {
+      method: 'POST',
+      headers: { cookie: cookieHeader },
+    });
+    assert.equal(restoreRes.status, 200);
+    const restoredJson = (await restoreRes.json()) as { item: { id: string; deletedAt: string | null } };
+    assert.equal(restoredJson.item.deletedAt, null);
+
+    const resetRes = await fetch(`${origin}/poc-uploader/api/competitors/${created.item.id}/reset-analysis`, {
+      method: 'POST',
+      headers: { cookie: cookieHeader },
+    });
+    assert.equal(resetRes.status, 200);
+    const resetJson = (await resetRes.json()) as {
+      item: { id: string; externalVideoId: string; videoPreviewUrl: string | null };
+      previousId: string;
+      message: string;
+    };
+    assert.equal(resetJson.previousId, created.item.id);
+    assert.notEqual(resetJson.item.id, created.item.id);
+    assert.match(resetJson.item.id, ULID_REGEX);
+    assert.equal(resetJson.item.externalVideoId, 'subpath-ext-1');
+    assert.ok(resetJson.item.videoPreviewUrl);
+
+    const permDeleteRes = await fetch(`${origin}/poc-uploader/api/competitors/${resetJson.item.id}/permanent`, {
+      method: 'DELETE',
+      headers: { cookie: cookieHeader },
+    });
+    assert.equal(permDeleteRes.status, 200);
+    const permDeleteJson = (await permDeleteRes.json()) as { id: string; deleted: boolean; mode: string };
+    assert.equal(permDeleteJson.deleted, true);
+    assert.equal(permDeleteJson.mode, 'hard');
+    assert.equal(permDeleteJson.id, resetJson.item.id);
+  } finally {
+    if (apiServer) {
+      await new Promise<void>((r) => apiServer!.close(() => r()));
+    }
+    await new Promise<void>((r) => fmServer.close(() => r()));
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('API integration: reset-analysis, status=active|archived|all, restore (with 409 conflict), and hard delete', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'competitor-demo-ops-test-'));
+
+  const fmServer = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      if (req.url === '/v1/file/internal/resource/temp-access-url/batch') {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { object_keys: string[] };
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            data: body.object_keys.map((key) => ({
+              object_key: key,
+              url: `https://obs-preview.local/${key}?signed=1`,
+            })),
+          }),
+        );
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+
+  await new Promise<void>((r) => fmServer.listen(0, '127.0.0.1', r));
+  const fmPort = (fmServer.address() as AddressInfo).port;
+
+  const mockStorage: StorageUploader = {
+    async uploadFile({ filePath, sha256 }) {
+      const hash = sha256 ?? (await computeFileSha256(filePath));
+      return { etag: 'etag-demo', key: `mcp-files/test-app/${hash}` };
+    },
+    async deleteObject() {},
+    close() {},
+  };
+
+  const pg = new InMemoryPgDouble();
+  const repository = new CompetitorRepository(pg);
+  const fileManager = new FileManagerClient({
+    baseUrl: `http://127.0.0.1:${fmPort}`,
+    appId: 'test-app',
+    appSecret: 'fakeTokenKey',
+    userId: 'aigc-service',
+    obsBucket: 'test-bucket',
+  });
+  const auth = new AdminAuth('secret-pass-123');
+  const app = createApp({
+    repository,
+    fileManager,
+    storage: mockStorage,
+    auth,
+    publicDir: resolve(process.cwd(), 'public'),
+  });
+
+  let apiServer: Server | undefined;
+  try {
+    apiServer = await new Promise<Server>((resolveServer) => {
+      const s = app.listen(0, '127.0.0.1', () => resolveServer(s));
+    });
+    const baseUrl = `http://127.0.0.1:${(apiServer.address() as AddressInfo).port}`;
+
+    const loginRes = await fetch(`${baseUrl}/api/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ password: 'secret-pass-123' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const cookieHeader = (loginRes.headers.get('set-cookie') ?? '').split(';')[0];
+
+    const mp4Path = join(workDir, 'demo.mp4');
+    makeTestMp4(mp4Path);
+    const mp4Bytes = await readFile(mp4Path);
+
+    // 1. Upload record A without external_video_id (auto-set to id) -> reset-analysis updates both id and external_video_id
+    const formA = new FormData();
+    formA.set('video', new Blob([mp4Bytes], { type: 'video/mp4' }), 'demo-a.mp4');
+    formA.set('title', '自动外部ID视频');
+    formA.set('platform', 'douyin');
+    const createARes = await fetch(`${baseUrl}/api/competitors`, {
+      method: 'POST',
+      headers: { cookie: cookieHeader },
+      body: formA,
+    });
+    assert.equal(createARes.status, 201);
+    const createdA = (await createARes.json()) as { item: { id: string; externalVideoId: string } };
+    assert.equal(createdA.item.externalVideoId, createdA.item.id);
+
+    const resetARes = await fetch(`${baseUrl}/api/competitors/${createdA.item.id}/reset-analysis`, {
+      method: 'POST',
+      headers: { cookie: cookieHeader },
+    });
+    assert.equal(resetARes.status, 200);
+    const resetAJson = (await resetARes.json()) as {
+      item: { id: string; externalVideoId: string; videoPreviewUrl: string | null };
+      previousId: string;
+      message: string;
+    };
+    assert.equal(resetAJson.previousId, createdA.item.id);
+    assert.notEqual(resetAJson.item.id, createdA.item.id);
+    assert.match(resetAJson.item.id, ULID_REGEX);
+    assert.equal(resetAJson.item.externalVideoId, resetAJson.item.id);
+    assert.ok(resetAJson.item.videoPreviewUrl);
+    assert.match(resetAJson.message, /引用创作/);
+
+    // Old ID no longer exists -> 404
+    const resetOldRes = await fetch(`${baseUrl}/api/competitors/${createdA.item.id}/reset-analysis`, {
+      method: 'POST',
+      headers: { cookie: cookieHeader },
+    });
+    assert.equal(resetOldRes.status, 404);
+
+    // 2. Upload record B with custom external_video_id -> reset-analysis keeps custom external_video_id
+    const formB = new FormData();
+    formB.set('video', new Blob([mp4Bytes], { type: 'video/mp4' }), 'demo-b.mp4');
+    formB.set('title', '自定义外部ID视频');
+    formB.set('platform', 'kuaishou');
+    formB.set('external_video_id', 'custom-ext-b');
+    const createBRes = await fetch(`${baseUrl}/api/competitors`, {
+      method: 'POST',
+      headers: { cookie: cookieHeader },
+      body: formB,
+    });
+    assert.equal(createBRes.status, 201);
+    const createdB = (await createBRes.json()) as { item: { id: string } };
+
+    const resetBRes = await fetch(`${baseUrl}/api/competitors/${createdB.item.id}/reset-analysis`, {
+      method: 'POST',
+      headers: { cookie: cookieHeader },
+    });
+    assert.equal(resetBRes.status, 200);
+    const resetBJson = (await resetBRes.json()) as { item: { id: string; externalVideoId: string } };
+    assert.notEqual(resetBJson.item.id, createdB.item.id);
+    assert.equal(resetBJson.item.externalVideoId, 'custom-ext-b');
+
+    // 3. Soft delete record B -> verify reset-analysis returns 404 on archived record, and status=active|archived|all
+    const softDelB = await fetch(`${baseUrl}/api/competitors/${resetBJson.item.id}`, {
+      method: 'DELETE',
+      headers: { cookie: cookieHeader },
+    });
+    assert.equal(softDelB.status, 200);
+    const softDelBJson = (await softDelB.json()) as { id: string; deleted: boolean; mode: string };
+    assert.equal(softDelBJson.deleted, true);
+    assert.equal(softDelBJson.mode, 'soft');
+
+    const resetArchivedRes = await fetch(`${baseUrl}/api/competitors/${resetBJson.item.id}/reset-analysis`, {
+      method: 'POST',
+      headers: { cookie: cookieHeader },
+    });
+    assert.equal(resetArchivedRes.status, 404);
+
+    const invalidStatusRes = await fetch(`${baseUrl}/api/competitors?status=bogus`, {
+      headers: { cookie: cookieHeader },
+    });
+    assert.equal(invalidStatusRes.status, 400);
+
+    const activeList = (await (
+      await fetch(`${baseUrl}/api/competitors?status=active`, { headers: { cookie: cookieHeader } })
+    ).json()) as { items: Array<{ id: string; deletedAt: string | null }> };
+    assert.equal(activeList.items.length, 1);
+    assert.equal(activeList.items[0].id, resetAJson.item.id);
+    assert.equal(activeList.items[0].deletedAt, null);
+
+    const archivedList = (await (
+      await fetch(`${baseUrl}/api/competitors?status=archived`, { headers: { cookie: cookieHeader } })
+    ).json()) as { items: Array<{ id: string; deletedAt: string | null }> };
+    assert.equal(archivedList.items.length, 1);
+    assert.equal(archivedList.items[0].id, resetBJson.item.id);
+    assert.ok(archivedList.items[0].deletedAt);
+
+    const allList = (await (
+      await fetch(`${baseUrl}/api/competitors?status=all`, { headers: { cookie: cookieHeader } })
+    ).json()) as { items: Array<{ id: string; deletedAt: string | null }> };
+    assert.equal(allList.items.length, 2);
+    assert.equal(allList.items[0].deletedAt, null);
+    assert.ok(allList.items[1].deletedAt);
+
+    // 4. Create active record C with same (kuaishou, custom-ext-b) -> restore B triggers 409 conflict
+    const formC = new FormData();
+    formC.set('video', new Blob([mp4Bytes], { type: 'video/mp4' }), 'demo-c.mp4');
+    formC.set('title', '冲突占用视频');
+    formC.set('platform', 'kuaishou');
+    formC.set('external_video_id', 'custom-ext-b');
+    const createCRes = await fetch(`${baseUrl}/api/competitors`, {
+      method: 'POST',
+      headers: { cookie: cookieHeader },
+      body: formC,
+    });
+    assert.equal(createCRes.status, 201);
+    const createdC = (await createCRes.json()) as { item: { id: string } };
+
+    const conflictRestoreRes = await fetch(`${baseUrl}/api/competitors/${resetBJson.item.id}/restore`, {
+      method: 'POST',
+      headers: { cookie: cookieHeader },
+    });
+    assert.equal(conflictRestoreRes.status, 409);
+
+    // Hard delete active record C using ?hard=true, then restore B succeeds and clears deleted_at / delete_user_id
+    const hardDelCRes = await fetch(`${baseUrl}/api/competitors/${createdC.item.id}?hard=true`, {
+      method: 'DELETE',
+      headers: { cookie: cookieHeader },
+    });
+    assert.equal(hardDelCRes.status, 200);
+    const hardDelCJson = (await hardDelCRes.json()) as { id: string; deleted: boolean; mode: string };
+    assert.equal(hardDelCJson.id, createdC.item.id);
+    assert.equal(hardDelCJson.deleted, true);
+    assert.equal(hardDelCJson.mode, 'hard');
+
+    const restoreBRes = await fetch(`${baseUrl}/api/competitors/${resetBJson.item.id}/restore`, {
+      method: 'POST',
+      headers: { cookie: cookieHeader },
+    });
+    assert.equal(restoreBRes.status, 200);
+    const restoreBJson = (await restoreBRes.json()) as { item: { id: string; deletedAt: string | null } };
+    assert.equal(restoreBJson.item.deletedAt, null);
+    assert.equal(pg.rows.get(resetBJson.item.id)?.delete_user_id, null);
+
+    // 5. Soft delete B again, then hard delete archived record via /permanent; repeating returns 404
+    await fetch(`${baseUrl}/api/competitors/${resetBJson.item.id}`, {
+      method: 'DELETE',
+      headers: { cookie: cookieHeader },
+    });
+    const permDelBRes = await fetch(`${baseUrl}/api/competitors/${resetBJson.item.id}/permanent`, {
+      method: 'DELETE',
+      headers: { cookie: cookieHeader },
+    });
+    assert.equal(permDelBRes.status, 200);
+    const permDelBJson = (await permDelBRes.json()) as { id: string; deleted: boolean; mode: string };
+    assert.equal(permDelBJson.deleted, true);
+    assert.equal(permDelBJson.mode, 'hard');
+
+    const repeatHardDelRes = await fetch(`${baseUrl}/api/competitors/${resetBJson.item.id}/permanent`, {
+      method: 'DELETE',
+      headers: { cookie: cookieHeader },
+    });
+    assert.equal(repeatHardDelRes.status, 404);
+
+    // Also verify ?hard=1 on active record A works
+    const hardDelARes = await fetch(`${baseUrl}/api/competitors/${resetAJson.item.id}?hard=1`, {
+      method: 'DELETE',
+      headers: { cookie: cookieHeader },
+    });
+    assert.equal(hardDelARes.status, 200);
+    const remaining = (await (
+      await fetch(`${baseUrl}/api/competitors?status=all`, { headers: { cookie: cookieHeader } })
+    ).json()) as { items: unknown[] };
+    assert.equal(remaining.items.length, 0);
   } finally {
     if (apiServer) {
       await new Promise<void>((r) => apiServer!.close(() => r()));

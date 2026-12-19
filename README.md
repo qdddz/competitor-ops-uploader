@@ -81,6 +81,17 @@ npm run dev
 3. 访问无尾部斜杠的 `/poc-uploader`（或 `/poc-uploader?tab=1`）时，服务端返回 `302` 相对重定向 `Location: poc-uploader/`（不以 `/` 开头），避免丢失外层 `/vgee` 前缀；
 4. 前端页面资源（`./styles.css`、`./app.js`）与接口请求（`./api/...`）均使用相对路径，登录 Cookie 保持 `Path=/`，确保外层前缀透传下所有静态资源、鉴权与 CRUD 操作正常。
 
+## 运营演示操作与接口说明
+
+管理台支持以下演示与数据生命周期接口（均严格限定 `app_id='__platform__' AND source_type='preset' AND visibility='public'`）：
+
+- **`GET /api/competitors?status=active|archived|all`**：默认 `status=active`（仅上架中），可切换查看 `archived`（已下架）或 `all`（全部，上架中排在前面），返回记录均含 `deletedAt`。
+- **`POST /api/competitors/:id/reset-analysis`（重置拆解，零 Redis 依赖）**：仅对上架中记录生效，在数据库内将记录 `id` 替换为新生成的 ULID（若 `external_video_id` 原值等于旧 `id` 也会同步更新为新 ID），无需重新上传视频即可绕过前端/工作台旧拆解缓存；演示时点击卡片「重置拆解」后刷新工作台竞品列表并点击「引用创作」即可重新触发拆解。
+- **`POST /api/competitors/:id/restore`（恢复上架）**：仅对已下架记录生效，清空 `deleted_at` 与 `delete_user_id`；若与现存有效记录冲突 `(app_id, platform, external_video_id)` 返回 `409`。
+- **`DELETE /api/competitors/:id`（软删除 / 硬删除）**：
+  - 默认（无 `hard` 参数）执行软删除下架，返回 `{ ok: true, id, deleted: true, mode: 'soft' }`；
+  - 传入 `?hard=true` 或 `?hard=1`，或调用显式别名 **`DELETE /api/competitors/:id/permanent`**，对上架中或已下架记录直接执行物理删除（仅删数据库行，不影响 OBS 内容寻址共享对象），返回 `{ ok: true, id, deleted: true, mode: 'hard' }`。
+
 ## 常见排障
 
 1. **顶部「FileManager 预签名上传」显示失败**：

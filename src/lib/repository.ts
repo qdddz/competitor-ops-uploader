@@ -10,6 +10,8 @@ export interface Queryable {
   ) => Promise<{ rows: T[]; rowCount?: number | null }>;
 }
 
+export type CompetitorListStatus = 'active' | 'archived' | 'all';
+
 export interface CompetitorVideoRow extends Record<string, unknown> {
   id: string;
   app_id: string;
@@ -38,6 +40,7 @@ export interface CompetitorVideoRow extends Record<string, unknown> {
   update_user_id: string;
   created_at: string | Date;
   updated_at: string | Date;
+  deleted_at?: string | Date | null;
 }
 
 export interface CompetitorVideoRecord {
@@ -63,6 +66,7 @@ export interface CompetitorVideoRecord {
   views: number | null;
   createdAt: string;
   updatedAt: string;
+  deletedAt: string | null;
 }
 
 export interface CreatePresetParams {
@@ -126,7 +130,8 @@ const SELECT_COLUMNS = `
   create_user_id,
   update_user_id,
   created_at,
-  updated_at
+  updated_at,
+  deleted_at
 `;
 
 function mapRow(row: CompetitorVideoRow): CompetitorVideoRecord {
@@ -153,6 +158,12 @@ function mapRow(row: CompetitorVideoRow): CompetitorVideoRecord {
     views: row.views === null ? null : Number(row.views),
     createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
     updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at),
+    deletedAt:
+      row.deleted_at === null || row.deleted_at === undefined
+        ? null
+        : row.deleted_at instanceof Date
+          ? row.deleted_at.toISOString()
+          : String(row.deleted_at),
   };
 }
 
@@ -183,13 +194,20 @@ export class CompetitorRepository {
     }
   }
 
-  async listPresets(filter: { q?: string; platform?: string } = {}): Promise<CompetitorVideoRecord[]> {
+  async listPresets(
+    filter: { q?: string; platform?: string; status?: CompetitorListStatus } = {},
+  ): Promise<CompetitorVideoRecord[]> {
+    const status: CompetitorListStatus = filter.status ?? 'active';
     const conditions = [
       `app_id = $1`,
       `source_type = 'preset'`,
       `visibility = 'public'`,
-      `deleted_at IS NULL`,
     ];
+    if (status === 'active') {
+      conditions.push(`deleted_at IS NULL`);
+    } else if (status === 'archived') {
+      conditions.push(`deleted_at IS NOT NULL`);
+    }
     const values: unknown[] = [PLATFORM_APP_ID];
 
     const search = filter.q?.trim();
@@ -205,11 +223,12 @@ export class CompetitorRepository {
       conditions.push(`platform = $${values.length}`);
     }
 
+    const orderPrefix = status === 'all' ? '(deleted_at IS NOT NULL) ASC, ' : '';
     const sql = `
       SELECT ${SELECT_COLUMNS}
       FROM t_competitor_video
       WHERE ${conditions.join(' AND ')}
-      ORDER BY COALESCE(heat_value, -1) DESC, sort_order ASC, id ASC
+      ORDER BY ${orderPrefix}COALESCE(heat_value, -1) DESC, sort_order ASC, id ASC
     `;
     const { rows } = await this.db.query<CompetitorVideoRow>(sql, values);
     return rows.map(mapRow);
@@ -354,6 +373,94 @@ export class CompetitorRepository {
     `;
 
     const { rows } = await this.db.query<{ id: string }>(sql, [id, PLATFORM_APP_ID, PLATFORM_ACTOR]);
+    if (rows.length === 0) {
+      throw new RepositoryNotFoundError();
+    }
+    return { id: rows[0].id.trim() };
+  }
+
+  async resetAnalysisId(
+    id: string,
+    newId: string,
+  ): Promise<{ item: CompetitorVideoRecord; previousId: string }> {
+    const sql = `
+      UPDATE t_competitor_video
+      SET
+        id = $2,
+        external_video_id = CASE WHEN external_video_id = $1 THEN $2 ELSE external_video_id END,
+        updated_at = now(),
+        update_user_id = $4
+      WHERE id = $1
+        AND app_id = $3
+        AND source_type = 'preset'
+        AND visibility = 'public'
+        AND deleted_at IS NULL
+      RETURNING ${SELECT_COLUMNS}
+    `;
+
+    try {
+      const { rows } = await this.db.query<CompetitorVideoRow>(sql, [
+        id,
+        newId,
+        PLATFORM_APP_ID,
+        PLATFORM_ACTOR,
+      ]);
+      if (rows.length === 0) {
+        throw new RepositoryNotFoundError('未找到对应上架中的竞品视频记录');
+      }
+      return {
+        item: mapRow(rows[0]),
+        previousId: id,
+      };
+    } catch (err) {
+      if (isUniqueExternalIdViolation(err)) {
+        throw new RepositoryConflictError('重置 ID 触发唯一索引冲突，请重试');
+      }
+      throw err;
+    }
+  }
+
+  async restorePreset(id: string): Promise<CompetitorVideoRecord> {
+    const sql = `
+      UPDATE t_competitor_video
+      SET
+        deleted_at = NULL,
+        delete_user_id = NULL,
+        updated_at = now(),
+        update_user_id = $3
+      WHERE id = $1
+        AND app_id = $2
+        AND source_type = 'preset'
+        AND visibility = 'public'
+        AND deleted_at IS NOT NULL
+      RETURNING ${SELECT_COLUMNS}
+    `;
+
+    try {
+      const { rows } = await this.db.query<CompetitorVideoRow>(sql, [id, PLATFORM_APP_ID, PLATFORM_ACTOR]);
+      if (rows.length === 0) {
+        throw new RepositoryNotFoundError('未找到对应的已下架竞品视频记录');
+      }
+      return mapRow(rows[0]);
+    } catch (err) {
+      if (isUniqueExternalIdViolation(err)) {
+        throw new RepositoryConflictError('同一平台下已存在相同的 external_video_id，无法恢复上架');
+      }
+      throw err;
+    }
+  }
+
+  async hardDeletePreset(id: string): Promise<{ id: string }> {
+    const sql = `
+      DELETE FROM t_competitor_video
+      WHERE id = $1
+        AND app_id = $2
+        AND source_type = 'preset'
+        AND visibility = 'public'
+      RETURNING id
+    `;
+
+    const { rows } = await this.db.query<{ id: string }>(sql, [id, PLATFORM_APP_ID]);
     if (rows.length === 0) {
       throw new RepositoryNotFoundError();
     }

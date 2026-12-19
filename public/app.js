@@ -3,6 +3,7 @@ const $ = (id) => document.getElementById(id);
 const state = {
   authEnabled: false,
   authenticated: false,
+  listStatus: 'active',
   items: [],
   videoFile: null,
   coverFile: null,
@@ -37,6 +38,16 @@ function setAlert(el, message) {
   } else {
     el.textContent = message;
     showEl(el, true);
+  }
+}
+
+let listToastTimer;
+function showListToast(message) {
+  const el = $('list-toast');
+  clearTimeout(listToastTimer);
+  setAlert(el, message);
+  if (message) {
+    listToastTimer = setTimeout(() => setAlert(el, ''), 8000);
   }
 }
 
@@ -344,6 +355,7 @@ async function loadCompetitors() {
   const q = $('search-input').value.trim();
   const platform = $('filter-platform').value;
   const params = new URLSearchParams();
+  params.set('status', state.listStatus);
   if (q) params.set('q', q);
   if (platform) params.set('platform', platform);
 
@@ -369,21 +381,43 @@ async function loadCompetitors() {
 function renderCompetitorList() {
   const container = $('competitor-list');
   if (state.items.length === 0) {
-    container.innerHTML = `<div class="empty-state">暂无匹配的平台公共预制竞品记录</div>`;
+    const emptyText =
+      state.listStatus === 'archived'
+        ? '暂无已下架的平台公共预制竞品记录'
+        : '暂无匹配的平台公共预制竞品记录';
+    container.innerHTML = `<div class="empty-state">${emptyText}</div>`;
     return;
   }
 
   container.innerHTML = state.items
     .map((item) => {
+      const isArchived = Boolean(item.deletedAt);
       const thumb = item.coverPreviewUrl
         ? `<img src="${escapeHtml(item.coverPreviewUrl)}" alt="${escapeHtml(item.title)}" loading="lazy" />`
         : `<div class="thumb-placeholder">暂无封面预览</div>`;
 
       const brandModel = [item.brandName, item.modelName].filter(Boolean).join(' / ');
       const durationBadge = item.durationSeconds ? `<span class="thumb-duration">${item.durationSeconds}s</span>` : '';
+      const previewBtn = item.videoPreviewUrl
+        ? `<button type="button" class="btn btn-secondary btn-sm" data-action="preview">预览</button>`
+        : '';
+
+      const actionsHtml = isArchived
+        ? `
+          ${previewBtn}
+          <button type="button" class="btn btn-success-outline btn-sm" data-action="restore">恢复上架</button>
+          <button type="button" class="btn btn-danger btn-sm" data-action="hard-delete">彻底删除</button>
+        `
+        : `
+          ${previewBtn}
+          <button type="button" class="btn btn-ghost btn-sm" data-action="edit">编辑</button>
+          <button type="button" class="btn btn-warn-outline btn-sm" data-action="reset">重置拆解</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="delete">下架</button>
+          <button type="button" class="btn btn-danger btn-sm" data-action="hard-delete">彻底删除</button>
+        `;
 
       return `
-        <article class="competitor-row" data-id="${escapeHtml(item.id)}">
+        <article class="competitor-row${isArchived ? ' competitor-row-archived' : ''}" data-id="${escapeHtml(item.id)}">
           <div class="thumb-box" data-action="preview" title="点击预览播放">
             ${thumb}
             ${durationBadge}
@@ -391,6 +425,7 @@ function renderCompetitorList() {
           <div class="row-main">
             <div class="row-title-line">
               <span class="row-title">${escapeHtml(item.title)}</span>
+              ${isArchived ? '<span class="badge badge-archived">已下架</span>' : ''}
               <span class="badge badge-platform">${escapeHtml(item.platform || 'preset')}</span>
               ${brandModel ? `<span class="badge badge-neutral">${escapeHtml(brandModel)}</span>` : ''}
             </div>
@@ -402,13 +437,12 @@ function renderCompetitorList() {
               <span>发布日期: ${escapeHtml(item.publishedOn || '-')}</span>
               <span>排序: ${item.sortOrder}</span>
               <span>大小: ${item.videoSizeBytes ? formatBytes(item.videoSizeBytes) : '-'}</span>
+              ${isArchived ? `<span>下架时间: ${escapeHtml(item.deletedAt)}</span>` : ''}
             </div>
             ${item.reason ? `<div class="row-reason">${escapeHtml(item.reason)}</div>` : ''}
           </div>
           <div class="row-actions">
-            <button type="button" class="btn btn-secondary btn-sm" data-action="preview">预览播放</button>
-            <button type="button" class="btn btn-ghost btn-sm" data-action="edit">编辑</button>
-            <button type="button" class="btn btn-danger btn-sm" data-action="delete">下架</button>
+            ${actionsHtml}
           </div>
         </article>
       `;
@@ -462,6 +496,31 @@ function openDeleteModal(item) {
   $('delete-id').value = item.id;
   $('delete-confirm-text').textContent = `即将下架「${item.title}」（ID: ${item.id}）。`;
   $('delete-modal').showModal();
+}
+
+function openResetModal(item) {
+  setAlert($('reset-error'), '');
+  $('reset-id').value = item.id;
+  $('reset-confirm-text').textContent = `即将重置「${item.title}」（当前 ID: ${item.id}）的拆解状态。`;
+  $('reset-modal').showModal();
+}
+
+function openHardDeleteModal(item) {
+  setAlert($('hard-delete-error'), '');
+  $('hard-delete-id').value = item.id;
+  $('hard-delete-confirm-text').textContent = `即将彻底物理删除「${item.title}」（ID: ${item.id}）。`;
+  $('hard-delete-modal').showModal();
+}
+
+async function handleRestoreItem(item) {
+  setAlert($('list-error'), '');
+  try {
+    await apiJson(`./api/competitors/${encodeURIComponent(item.id)}/restore`, { method: 'POST' });
+    showListToast(`已恢复上架「${item.title}」（ID: ${item.id}）`);
+    await loadCompetitors();
+  } catch (err) {
+    setAlert($('list-error'), err instanceof Error ? err.message : '恢复上架失败');
+  }
 }
 
 function closeModal(id) {
@@ -527,6 +586,18 @@ function bindEvents() {
 
   $('upload-form').addEventListener('submit', handleUploadSubmit);
 
+  $('status-tabs').addEventListener('click', (e) => {
+    const tab = e.target.closest('[data-status]');
+    if (!tab) return;
+    const nextStatus = tab.dataset.status;
+    if (!nextStatus || nextStatus === state.listStatus) return;
+    state.listStatus = nextStatus;
+    $('status-tabs')
+      .querySelectorAll('[data-status]')
+      .forEach((btn) => btn.classList.toggle('active', btn.dataset.status === nextStatus));
+    loadCompetitors();
+  });
+
   let searchTimer;
   $('search-input').addEventListener('input', () => {
     clearTimeout(searchTimer);
@@ -545,7 +616,10 @@ function bindEvents() {
     const action = actionEl.dataset.action;
     if (action === 'preview') openPreviewModal(item);
     if (action === 'edit') openEditModal(item);
+    if (action === 'reset') openResetModal(item);
     if (action === 'delete') openDeleteModal(item);
+    if (action === 'restore') void handleRestoreItem(item);
+    if (action === 'hard-delete') openHardDeleteModal(item);
   });
 
   $('edit-form').addEventListener('submit', async (e) => {
@@ -588,9 +662,46 @@ function bindEvents() {
     try {
       await apiJson(`./api/competitors/${encodeURIComponent(id)}`, { method: 'DELETE' });
       closeModal('delete-modal');
+      showListToast(`已下架记录（ID: ${id}），可在「已下架」筛选中恢复或彻底删除`);
       await loadCompetitors();
     } catch (err) {
       setAlert($('delete-error'), err instanceof Error ? err.message : '下架失败');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $('confirm-reset-btn').addEventListener('click', async () => {
+    setAlert($('reset-error'), '');
+    const id = $('reset-id').value;
+    const btn = $('confirm-reset-btn');
+    btn.disabled = true;
+    try {
+      const result = await apiJson(`./api/competitors/${encodeURIComponent(id)}/reset-analysis`, {
+        method: 'POST',
+      });
+      closeModal('reset-modal');
+      showListToast(`${result.message}（旧 ID: ${result.previousId} → 新 ID: ${result.item.id}）`);
+      await loadCompetitors();
+    } catch (err) {
+      setAlert($('reset-error'), err instanceof Error ? err.message : '重置拆解失败');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $('confirm-hard-delete-btn').addEventListener('click', async () => {
+    setAlert($('hard-delete-error'), '');
+    const id = $('hard-delete-id').value;
+    const btn = $('confirm-hard-delete-btn');
+    btn.disabled = true;
+    try {
+      await apiJson(`./api/competitors/${encodeURIComponent(id)}/permanent`, { method: 'DELETE' });
+      closeModal('hard-delete-modal');
+      showListToast(`已彻底物理删除数据库记录（ID: ${id}）`);
+      await loadCompetitors();
+    } catch (err) {
+      setAlert($('hard-delete-error'), err instanceof Error ? err.message : '彻底删除失败');
     } finally {
       btn.disabled = false;
     }

@@ -21,6 +21,8 @@ import {
   CompetitorRepository,
   RepositoryConflictError,
   RepositoryNotFoundError,
+  type CompetitorListStatus,
+  type CompetitorVideoRecord,
 } from './lib/repository.js';
 import { generateUlid, isValidUlid } from './lib/ulid.js';
 import {
@@ -30,7 +32,17 @@ import {
 } from './lib/validation.js';
 
 export interface AppDependencies {
-  repository: Pick<CompetitorRepository, 'ping' | 'listPresets' | 'createPreset' | 'updatePreset' | 'softDeletePreset'>;
+  repository: Pick<
+    CompetitorRepository,
+    | 'ping'
+    | 'listPresets'
+    | 'createPreset'
+    | 'updatePreset'
+    | 'softDeletePreset'
+    | 'resetAnalysisId'
+    | 'restorePreset'
+    | 'hardDeletePreset'
+  >;
   fileManager: Pick<FileManagerClient, 'requestUploadUrl' | 'resolveTempAccessUrls'>;
   storage: Pick<StorageUploader, 'uploadFile' | 'deleteObject'>;
   auth: AdminAuth;
@@ -193,6 +205,24 @@ function resolveItemPreviewUrl(key: string | null, signedUrls: Map<string, strin
   return signedUrls.get(key) ?? null;
 }
 
+function parseListStatusQuery(raw: unknown): CompetitorListStatus {
+  if (raw === undefined || raw === '') {
+    return 'active';
+  }
+  if (raw === 'active' || raw === 'archived' || raw === 'all') {
+    return raw;
+  }
+  throw new InputValidationError('无效的 status 参数，仅支持 active / archived / all');
+}
+
+function parseUlidParam(raw: unknown): string {
+  const id = String(raw ?? '').trim();
+  if (!isValidUlid(id)) {
+    throw new InputValidationError('无效的竞品 ID 格式');
+  }
+  return id;
+}
+
 export function createApp(deps: AppDependencies): Express {
   const app = express();
   const basePath = parseBasePath(deps.basePath);
@@ -286,24 +316,40 @@ export function createApp(deps: AppDependencies): Express {
     });
   });
 
+  const attachPreviewUrls = async (rows: CompetitorVideoRecord[]) => {
+    const objectKeys: string[] = [];
+    for (const row of rows) {
+      if (isManagedObjectKey(row.videoObjectKey)) objectKeys.push(row.videoObjectKey);
+      if (isManagedObjectKey(row.coverObjectKey)) objectKeys.push(row.coverObjectKey);
+    }
+
+    let resolved: { ok: boolean; urls: Map<string, string>; error?: string };
+    try {
+      resolved = await deps.fileManager.resolveTempAccessUrls(objectKeys, 900);
+    } catch (err) {
+      resolved = {
+        ok: false,
+        urls: new Map<string, string>(),
+        error: err instanceof Error ? err.message : 'FileManager 临时地址换取失败',
+      };
+    }
+
+    const items = rows.map((row) => ({
+      ...row,
+      videoPreviewUrl: resolveItemPreviewUrl(row.videoObjectKey, resolved.urls),
+      coverPreviewUrl: resolveItemPreviewUrl(row.coverObjectKey, resolved.urls),
+    }));
+
+    return { items, resolved };
+  };
+
   router.get('/api/competitors', deps.auth.requireAuth, async (req, res, next) => {
     try {
       const q = typeof req.query.q === 'string' ? req.query.q : undefined;
       const platform = typeof req.query.platform === 'string' ? req.query.platform : undefined;
-      const rows = await deps.repository.listPresets({ q, platform });
-
-      const objectKeys: string[] = [];
-      for (const row of rows) {
-        if (isManagedObjectKey(row.videoObjectKey)) objectKeys.push(row.videoObjectKey);
-        if (isManagedObjectKey(row.coverObjectKey)) objectKeys.push(row.coverObjectKey);
-      }
-
-      const resolved = await deps.fileManager.resolveTempAccessUrls(objectKeys, 900);
-      const items = rows.map((row) => ({
-        ...row,
-        videoPreviewUrl: resolveItemPreviewUrl(row.videoObjectKey, resolved.urls),
-        coverPreviewUrl: resolveItemPreviewUrl(row.coverObjectKey, resolved.urls),
-      }));
+      const status = parseListStatusQuery(req.query.status);
+      const rows = await deps.repository.listPresets({ q, platform, status });
+      const { items, resolved } = await attachPreviewUrls(rows);
 
       res.status(200).json({
         items,
@@ -403,10 +449,7 @@ export function createApp(deps: AppDependencies): Express {
 
   router.patch('/api/competitors/:id', deps.auth.requireAuth, async (req, res, next) => {
     try {
-      const id = String(req.params.id ?? '').trim();
-      if (!isValidUlid(id)) {
-        throw new InputValidationError('无效的竞品 ID 格式');
-      }
+      const id = parseUlidParam(req.params.id);
       const patch = parseUpdateCompetitorInput((req.body ?? {}) as Record<string, unknown>);
       const item = await deps.repository.updatePreset(id, patch);
       res.status(200).json({ item });
@@ -415,14 +458,58 @@ export function createApp(deps: AppDependencies): Express {
     }
   });
 
+  router.post('/api/competitors/:id/reset-analysis', deps.auth.requireAuth, async (req, res, next) => {
+    try {
+      const id = parseUlidParam(req.params.id);
+      let newId = generateUlid();
+      while (newId === id) {
+        newId = generateUlid();
+      }
+      const { item: updated, previousId } = await deps.repository.resetAnalysisId(id, newId);
+      const { items } = await attachPreviewUrls([updated]);
+      res.status(200).json({
+        item: items[0],
+        previousId,
+        message: '已重置拆解状态，刷新工作台竞品列表后点击「引用创作」即可重新拆解',
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/api/competitors/:id/restore', deps.auth.requireAuth, async (req, res, next) => {
+    try {
+      const id = parseUlidParam(req.params.id);
+      const item = await deps.repository.restorePreset(id);
+      res.status(200).json({ item });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  const handleHardDelete = async (id: string, res: Response) => {
+    const deleted = await deps.repository.hardDeletePreset(id);
+    res.status(200).json({ ok: true, id: deleted.id, deleted: true, mode: 'hard' });
+  };
+
+  router.delete('/api/competitors/:id/permanent', deps.auth.requireAuth, async (req, res, next) => {
+    try {
+      const id = parseUlidParam(req.params.id);
+      await handleHardDelete(id, res);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.delete('/api/competitors/:id', deps.auth.requireAuth, async (req, res, next) => {
     try {
-      const id = String(req.params.id ?? '').trim();
-      if (!isValidUlid(id)) {
-        throw new InputValidationError('无效的竞品 ID 格式');
+      const id = parseUlidParam(req.params.id);
+      if (req.query.hard === 'true' || req.query.hard === '1') {
+        await handleHardDelete(id, res);
+        return;
       }
       const deleted = await deps.repository.softDeletePreset(id);
-      res.status(200).json({ ok: true, id: deleted.id });
+      res.status(200).json({ ok: true, id: deleted.id, deleted: true, mode: 'soft' });
     } catch (err) {
       next(err);
     }
