@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ConfigError, loadConfig, loadDatabaseConfig } from '../config.js';
+import { ConfigError, loadConfig, loadDatabaseConfig, parseBasePath } from '../config.js';
 
 const BASE_ENV = {
   FILE_MANAGER_INTERNAL_APP_ID: 'aigc-service',
@@ -182,4 +182,49 @@ test('OBS_ENDPOINT is optional and accepts empty, bare domain, http://, and http
 
   const httpsEndpoint = loadConfig({ ...minEnv, OBS_ENDPOINT: 'https://obs.cn-north-4.myhuaweicloud.com' });
   assert.equal(httpsEndpoint.obs.endpoint, 'https://obs.cn-north-4.myhuaweicloud.com');
+});
+
+test('parseBasePath and loadConfig normalize BASE_PATH and reject unsafe values', () => {
+  const minEnv = {
+    FILE_MANAGER_INTERNAL_APP_ID: 'aigc-service',
+    FILE_MANAGER_INTERNAL_APP_SECRET: 'fakeTokenKey',
+    OBS_BUCKET: 'my-bucket',
+    DATABASE_URL: 'postgres://user:pass@postgres-host:5432/aigc',
+  };
+
+  assert.equal(parseBasePath(undefined), '');
+  assert.equal(parseBasePath(''), '');
+  assert.equal(parseBasePath('   '), '');
+  assert.equal(parseBasePath('/'), '');
+  assert.equal(parseBasePath(' / '), '');
+  assert.equal(parseBasePath('poc-uploader'), '/poc-uploader');
+  assert.equal(parseBasePath('/poc-uploader/'), '/poc-uploader');
+  assert.equal(parseBasePath(' /a/b/ '), '/a/b');
+
+  assert.equal(loadConfig(minEnv).basePath, '');
+  assert.equal(loadConfig({ ...minEnv, BASE_PATH: '/' }).basePath, '');
+  assert.equal(loadConfig({ ...minEnv, BASE_PATH: '/poc-uploader/' }).basePath, '/poc-uploader');
+
+  for (const invalid of [
+    '../etc',
+    '/poc/../admin',
+    '/poc//sub',
+    '//',
+    '/poc?tab=1',
+    '/poc#hash',
+    '/poc\\sub',
+    '/poc uploader',
+    '/poc\tuploader',
+    '/poc\u0007',
+  ]) {
+    assert.throws(
+      () => parseBasePath(invalid),
+      (err: unknown) => err instanceof ConfigError && /BASE_PATH/.test(err.message),
+      `Expected ConfigError for invalid BASE_PATH=${JSON.stringify(invalid)}`,
+    );
+    assert.throws(
+      () => loadConfig({ ...minEnv, BASE_PATH: invalid }),
+      (err: unknown) => err instanceof ConfigError,
+    );
+  }
 });

@@ -68,7 +68,17 @@ npm run dev
 | `DB_NAME` | 条件必填 | - | 全拆分模式数据库名（未提供 `DATABASE_URL` 时必填） |
 | `DB_SSL` | 否 | - | 是否启用 TLS（`true` / `false`，优先于 `DATABASE_URL` 中的 `sslmode`） |
 | `PORT` | 否 | `3800` | HTTP 服务监听端口 |
+| `BASE_PATH` | 否 | - | 子路径挂载前缀（默认留空或 `/` 表示根路径 `/`）。例如外层网关剥离 `/vgee`、Ingress `path: /poc-uploader` 不剥离前缀时设为 `/poc-uploader` |
 | `ADMIN_PASSWORD` | 否 | - | 可选后台访问口令（设置后启用 HttpOnly Cookie 登录态） |
+
+## 子路径部署（如 `/vgee/poc-uploader`）
+
+当服务运行在多层网关与不剥离前缀的 Ingress 之后（例如浏览器访问 `https://example.com/vgee/poc-uploader`，外层网关剥离 `/vgee` 转发到 CCE ELB Ingress，Ingress 按 `path: /poc-uploader` 原样转发到容器）：
+
+1. 在容器环境变量中设置 `BASE_PATH=/poc-uploader`（会自动规范化为 `/poc-uploader`，`BASE_PATH` 留空或 `/` 时完全保持根路径 `/` 兼容）；
+2. 根路径 `/healthz`（以及 `${BASE_PATH}/healthz`）始终返回 `200`，Dockerfile `HEALTHCHECK` 与 Kubernetes `livenessProbe` / `readinessProbe` 无需修改；
+3. 访问无尾部斜杠的 `/poc-uploader`（或 `/poc-uploader?tab=1`）时，服务端返回 `302` 相对重定向 `Location: poc-uploader/`（不以 `/` 开头），避免丢失外层 `/vgee` 前缀；
+4. 前端页面资源（`./styles.css`、`./app.js`）与接口请求（`./api/...`）均使用相对路径，登录 Cookie 保持 `Path=/`，确保外层前缀透传下所有静态资源、鉴权与 CRUD 操作正常。
 
 ## 常见排障
 

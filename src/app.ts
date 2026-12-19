@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import Busboy from 'busboy';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
+import { parseBasePath } from './config.js';
 import { AdminAuth, SESSION_COOKIE_NAME } from './lib/auth.js';
 import { FileManagerError, type FileManagerClient } from './lib/file-manager.js';
 import {
@@ -33,6 +34,7 @@ export interface AppDependencies {
   fileManager: Pick<FileManagerClient, 'requestUploadUrl' | 'resolveTempAccessUrls'>;
   storage: Pick<StorageUploader, 'uploadFile' | 'deleteObject'>;
   auth: AdminAuth;
+  basePath?: string;
   publicDir?: string;
   checkMediaToolsFn?: typeof checkMediaTools;
   probeVideoFn?: typeof probeAndValidateVideo;
@@ -193,6 +195,7 @@ function resolveItemPreviewUrl(key: string | null, signedUrls: Map<string, strin
 
 export function createApp(deps: AppDependencies): Express {
   const app = express();
+  const basePath = parseBasePath(deps.basePath);
   const publicDir = deps.publicDir ?? resolve(process.cwd(), 'public');
   const mediaToolsChecker = deps.checkMediaToolsFn ?? checkMediaTools;
   const probeVideo = deps.probeVideoFn ?? probeAndValidateVideo;
@@ -202,22 +205,29 @@ export function createApp(deps: AppDependencies): Express {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '256kb' }));
 
-  app.get('/healthz', (_req, res) => {
+  const sendHealthz = (_req: Request, res: Response) => {
     res.status(200).json({
       ok: true,
       service: 'competitor-ops-uploader',
       timestamp: new Date().toISOString(),
     });
-  });
+  };
 
-  app.get('/api/auth/me', (req, res) => {
+  // Always expose /healthz at root for Dockerfile HEALTHCHECK and K8s probes.
+  app.get('/healthz', sendHealthz);
+
+  const router = express.Router();
+
+  router.get('/healthz', sendHealthz);
+
+  router.get('/api/auth/me', (req, res) => {
     res.status(200).json({
       authEnabled: deps.auth.isEnabled(),
       authenticated: deps.auth.isAuthenticated(req),
     });
   });
 
-  app.post('/api/login', (req, res) => {
+  router.post('/api/login', (req, res) => {
     if (!deps.auth.isEnabled()) {
       res.status(200).json({ ok: true, authEnabled: false, authenticated: true });
       return;
@@ -229,6 +239,7 @@ export function createApp(deps: AppDependencies): Express {
     }
     const token = deps.auth.createSessionToken();
     const isHttps = req.secure || req.get('x-forwarded-proto') === 'https';
+    // Keep Cookie Path=/ so outer reverse-proxy prefixes (e.g. /vgee/poc-uploader/) still send the session cookie.
     res.cookie(SESSION_COOKIE_NAME, token, {
       httpOnly: true,
       sameSite: 'lax',
@@ -239,12 +250,12 @@ export function createApp(deps: AppDependencies): Express {
     res.status(200).json({ ok: true, authEnabled: true, authenticated: true });
   });
 
-  app.post('/api/logout', (_req, res) => {
+  router.post('/api/logout', (_req, res) => {
     res.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
     res.status(200).json({ ok: true });
   });
 
-  app.get('/api/status', deps.auth.requireAuth, async (_req, res) => {
+  router.get('/api/status', deps.auth.requireAuth, async (_req, res) => {
     const [db, fm, media] = await Promise.all([
       deps.repository.ping(),
       (async () => {
@@ -275,7 +286,7 @@ export function createApp(deps: AppDependencies): Express {
     });
   });
 
-  app.get('/api/competitors', deps.auth.requireAuth, async (req, res, next) => {
+  router.get('/api/competitors', deps.auth.requireAuth, async (req, res, next) => {
     try {
       const q = typeof req.query.q === 'string' ? req.query.q : undefined;
       const platform = typeof req.query.platform === 'string' ? req.query.platform : undefined;
@@ -306,7 +317,7 @@ export function createApp(deps: AppDependencies): Express {
     }
   });
 
-  app.post('/api/competitors', deps.auth.requireAuth, async (req, res, next) => {
+  router.post('/api/competitors', deps.auth.requireAuth, async (req, res, next) => {
     let tempDir: string | undefined;
     const uploadedKeys: string[] = [];
 
@@ -390,7 +401,7 @@ export function createApp(deps: AppDependencies): Express {
     }
   });
 
-  app.patch('/api/competitors/:id', deps.auth.requireAuth, async (req, res, next) => {
+  router.patch('/api/competitors/:id', deps.auth.requireAuth, async (req, res, next) => {
     try {
       const id = String(req.params.id ?? '').trim();
       if (!isValidUlid(id)) {
@@ -404,7 +415,7 @@ export function createApp(deps: AppDependencies): Express {
     }
   });
 
-  app.delete('/api/competitors/:id', deps.auth.requireAuth, async (req, res, next) => {
+  router.delete('/api/competitors/:id', deps.auth.requireAuth, async (req, res, next) => {
     try {
       const id = String(req.params.id ?? '').trim();
       if (!isValidUlid(id)) {
@@ -417,10 +428,28 @@ export function createApp(deps: AppDependencies): Express {
     }
   });
 
-  app.use(express.static(publicDir));
-  app.get('/', (_req, res) => {
+  router.use(express.static(publicDir, { redirect: false }));
+  router.get('/', (_req, res) => {
     res.sendFile(join(publicDir, 'index.html'));
   });
+
+  if (basePath) {
+    const lastSegment = basePath.slice(basePath.lastIndexOf('/') + 1);
+    // Intercept exact sub-path requests without trailing slash before mounting router,
+    // returning a relative Location so outer gateway prefixes (e.g. /vgee) are preserved.
+    app.use((req, res, next) => {
+      if ((req.method === 'GET' || req.method === 'HEAD') && req.path === basePath) {
+        const queryIdx = req.originalUrl.indexOf('?');
+        const query = queryIdx >= 0 ? req.originalUrl.slice(queryIdx) : '';
+        res.redirect(302, `${lastSegment}/${query}`);
+        return;
+      }
+      next();
+    });
+    app.use(basePath, router);
+  } else {
+    app.use(router);
+  }
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof InputValidationError || err instanceof MediaValidationError) {

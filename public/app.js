@@ -93,7 +93,7 @@ function renderAuthGate() {
 
 async function checkAuthAndBoot() {
   try {
-    const me = await apiJson('/api/auth/me');
+    const me = await apiJson('./api/auth/me');
     state.authEnabled = Boolean(me.authEnabled);
     state.authenticated = Boolean(me.authenticated);
     renderAuthGate();
@@ -117,7 +117,7 @@ async function checkConnectivity() {
   btn.disabled = true;
   btn.textContent = '检测中...';
   try {
-    const status = await apiJson('/api/status');
+    const status = await apiJson('./api/status');
     applyChip(
       'status-db',
       'status-db-detail',
@@ -240,7 +240,7 @@ function wireDropzone(zoneEl, inputEl, onSelect) {
 function uploadWithProgress(formData, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/competitors');
+    xhr.open('POST', './api/competitors');
     xhr.withCredentials = true;
 
     xhr.upload.onprogress = (event) => {
@@ -349,7 +349,7 @@ async function loadCompetitors() {
 
   try {
     const queryStr = params.toString();
-    const data = await apiJson(`/api/competitors${queryStr ? `?${queryStr}` : ''}`);
+    const data = await apiJson(`./api/competitors${queryStr ? `?${queryStr}` : ''}`);
     state.items = data.items || [];
     $('list-count').textContent = String(state.items.length);
 
@@ -481,7 +481,7 @@ function bindEvents() {
     const btn = $('login-submit-btn');
     btn.disabled = true;
     try {
-      await apiJson('/api/login', {
+      await apiJson('./api/login', {
         method: 'POST',
         body: JSON.stringify({ password: $('login-password').value }),
       });
@@ -497,7 +497,7 @@ function bindEvents() {
   });
 
   $('logout-btn').addEventListener('click', async () => {
-    await apiJson('/api/logout', { method: 'POST' }).catch(() => undefined);
+    await apiJson('./api/logout', { method: 'POST' }).catch(() => undefined);
     state.authenticated = false;
     renderAuthGate();
   });
@@ -555,7 +555,7 @@ function bindEvents() {
     const btn = $('save-edit-btn');
     btn.disabled = true;
     try {
-      await apiJson(`/api/competitors/${encodeURIComponent(id)}`, {
+      await apiJson(`./api/competitors/${encodeURIComponent(id)}`, {
         method: 'PATCH',
         body: JSON.stringify({
           title: $('edit-title').value,
@@ -586,7 +586,7 @@ function bindEvents() {
     const btn = $('confirm-delete-btn');
     btn.disabled = true;
     try {
-      await apiJson(`/api/competitors/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      await apiJson(`./api/competitors/${encodeURIComponent(id)}`, { method: 'DELETE' });
       closeModal('delete-modal');
       await loadCompetitors();
     } catch (err) {

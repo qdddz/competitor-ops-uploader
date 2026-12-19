@@ -18,6 +18,7 @@ services:
     #   DB_USER: ${DB_USER:-}
     #   DB_PASSWORD: ${DB_PASSWORD:-}
     #   DB_SSL: ${DB_SSL:-}
+    #   BASE_PATH: ${BASE_PATH:-}
     ports:
       - "${PORT:-3800}:${PORT:-3800}"
     # 若与宿主机或同 VPC 内网服务通信且需额外 CA 证书，可按需取消注释挂载：

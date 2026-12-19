@@ -11,6 +11,7 @@ export interface DatabasePoolConfig {
 
 export interface AppConfig {
   port: number;
+  basePath: string;
   database: DatabasePoolConfig;
   adminPassword?: string;
   fileManager: {
@@ -34,6 +35,28 @@ export class ConfigError extends Error {
     super(message);
     this.name = 'ConfigError';
   }
+}
+
+export function parseBasePath(raw: string | undefined): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed || trimmed === '/') {
+    return '';
+  }
+  if (
+    trimmed.includes('..') ||
+    trimmed.includes('//') ||
+    trimmed.includes('?') ||
+    trimmed.includes('#') ||
+    trimmed.includes('\\') ||
+    /[\s\p{Cc}]/u.test(trimmed)
+  ) {
+    throw new ConfigError(
+      'BASE_PATH must be a clean URL path prefix without "..", "//", "?", "#", "\\", whitespace, or control characters',
+    );
+  }
+  const withLeading = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  const normalized = withLeading.replace(/\/+$/, '');
+  return normalized === '/' ? '' : normalized;
 }
 
 export function decodeBase64Secret(raw: string | undefined): Buffer {
@@ -272,6 +295,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 
   return {
     port: parsePortValue(env.PORT, 3800, 'PORT'),
+    basePath: parseBasePath(env.BASE_PATH),
     database,
     ...(adminPassword ? { adminPassword } : {}),
     fileManager: {

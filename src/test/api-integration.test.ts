@@ -666,3 +666,195 @@ test('ObsStorageUploader streams files via presigned PUT URL, redacts errors, an
     await rm(workDir, { recursive: true, force: true });
   }
 });
+
+test('API integration (sub-path BASE_PATH=/poc-uploader): relative redirect, static assets without root paths, cookie Path=/, and CRUD', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'competitor-subpath-test-'));
+
+  const fmServer = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      if (req.url === '/v1/file/internal/resource/presigned/url') {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          file_sha256: string;
+          file_name: string;
+        };
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            upload: {
+              method: 'PUT',
+              url: `https://obs-presigned.local/mcp-files/test-app/${body.file_sha256}?file=${encodeURIComponent(body.file_name)}&Signature=sig`,
+              expires_at: '2026-12-18T14:00:00Z',
+            },
+          }),
+        );
+        return;
+      }
+      if (req.url === '/v1/file/internal/resource/temp-access-url/batch') {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { object_keys: string[] };
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            data: body.object_keys.map((key) => ({
+              object_key: key,
+              url: `https://obs-preview.local/${key}?signed=1`,
+            })),
+          }),
+        );
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+
+  await new Promise<void>((r) => fmServer.listen(0, '127.0.0.1', r));
+  const fmPort = (fmServer.address() as AddressInfo).port;
+
+  const mockStorage: StorageUploader = {
+    async uploadFile({ filePath, sha256 }) {
+      const hash = sha256 ?? (await computeFileSha256(filePath));
+      return { etag: 'etag-subpath', key: `mcp-files/test-app/${hash}` };
+    },
+    async deleteObject() {},
+    close() {},
+  };
+
+  const pg = new InMemoryPgDouble();
+  const repository = new CompetitorRepository(pg);
+  const fileManager = new FileManagerClient({
+    baseUrl: `http://127.0.0.1:${fmPort}`,
+    appId: 'test-app',
+    appSecret: 'fakeTokenKey',
+    userId: 'aigc-service',
+    obsBucket: 'test-bucket',
+  });
+  const auth = new AdminAuth('secret-pass-123');
+  const app = createApp({
+    repository,
+    fileManager,
+    storage: mockStorage,
+    auth,
+    basePath: '/poc-uploader',
+    publicDir: resolve(process.cwd(), 'public'),
+  });
+
+  let apiServer: Server | undefined;
+  try {
+    apiServer = await new Promise<Server>((resolveServer) => {
+      const s = app.listen(0, '127.0.0.1', () => resolveServer(s));
+    });
+    const origin = `http://127.0.0.1:${(apiServer.address() as AddressInfo).port}`;
+
+    // 1. Root /healthz remains available at 200
+    const rootHealthRes = await fetch(`${origin}/healthz`);
+    assert.equal(rootHealthRes.status, 200);
+    const subHealthRes = await fetch(`${origin}/poc-uploader/healthz`);
+    assert.equal(subHealthRes.status, 200);
+
+    // 2. Exact sub-path without trailing slash returns 302 relative redirect (no leading '/')
+    const redirectRes = await fetch(`${origin}/poc-uploader`, { redirect: 'manual' });
+    assert.equal(redirectRes.status, 302);
+    assert.equal(redirectRes.headers.get('location'), 'poc-uploader/');
+
+    const redirectQueryRes = await fetch(`${origin}/poc-uploader?tab=1`, { redirect: 'manual' });
+    assert.equal(redirectQueryRes.status, 302);
+    assert.equal(redirectQueryRes.headers.get('location'), 'poc-uploader/?tab=1');
+
+    const headRedirectRes = await fetch(`${origin}/poc-uploader`, { method: 'HEAD', redirect: 'manual' });
+    assert.equal(headRedirectRes.status, 302);
+    assert.equal(headRedirectRes.headers.get('location'), 'poc-uploader/');
+
+    // 3. Trailing slash and static assets return 200 and use relative paths only
+    const htmlRes = await fetch(`${origin}/poc-uploader/`);
+    assert.equal(htmlRes.status, 200);
+    const htmlText = await htmlRes.text();
+    assert.match(htmlText, /竞品视频运营管理台/);
+    assert.equal(htmlText.includes('href="/styles.css"'), false);
+    assert.equal(htmlText.includes('src="/app.js"'), false);
+    assert.equal(htmlText.includes('href="./styles.css"'), true);
+    assert.equal(htmlText.includes('src="./app.js"'), true);
+
+    const cssRes = await fetch(`${origin}/poc-uploader/styles.css`);
+    assert.equal(cssRes.status, 200);
+
+    const jsRes = await fetch(`${origin}/poc-uploader/app.js`);
+    assert.equal(jsRes.status, 200);
+    const jsText = await jsRes.text();
+    assert.equal(jsText.includes("'/api/"), false);
+    assert.equal(jsText.includes('`/api/'), false);
+    assert.equal(jsText.includes("'./api/"), true);
+
+    // 4. Login sets session cookie with Path=/ and sub-path APIs work end-to-end
+    const loginRes = await fetch(`${origin}/poc-uploader/api/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ password: 'secret-pass-123' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const setCookie = loginRes.headers.get('set-cookie') ?? '';
+    assert.match(setCookie, /competitor_ops_session=/);
+    assert.match(setCookie, /Path=\//i);
+    assert.equal(/Path=\/poc-uploader/i.test(setCookie), false);
+    const cookieHeader = setCookie.split(';')[0];
+
+    const statusRes = await fetch(`${origin}/poc-uploader/api/status`, {
+      headers: { cookie: cookieHeader },
+    });
+    assert.equal(statusRes.status, 200);
+    const statusJson = (await statusRes.json()) as { ok: boolean };
+    assert.equal(statusJson.ok, true);
+
+    // 5. CRUD under /poc-uploader/api/competitors
+    const mp4Path = join(workDir, 'subpath-sample.mp4');
+    makeTestMp4(mp4Path);
+    const mp4Bytes = await readFile(mp4Path);
+
+    const form = new FormData();
+    form.set('video', new Blob([mp4Bytes], { type: 'video/mp4' }), 'subpath-sample.mp4');
+    form.set('title', '子路径竞品视频');
+    form.set('platform', 'douyin');
+    form.set('external_video_id', 'subpath-ext-1');
+
+    const createRes = await fetch(`${origin}/poc-uploader/api/competitors`, {
+      method: 'POST',
+      headers: { cookie: cookieHeader },
+      body: form,
+    });
+    assert.equal(createRes.status, 201);
+    const created = (await createRes.json()) as { item: { id: string; title: string } };
+    assert.equal(created.item.title, '子路径竞品视频');
+
+    const listRes = await fetch(`${origin}/poc-uploader/api/competitors`, {
+      headers: { cookie: cookieHeader },
+    });
+    assert.equal(listRes.status, 200);
+    const listJson = (await listRes.json()) as { items: Array<{ id: string }> };
+    assert.equal(listJson.items.length, 1);
+    assert.equal(listJson.items[0].id, created.item.id);
+
+    const patchRes = await fetch(`${origin}/poc-uploader/api/competitors/${created.item.id}`, {
+      method: 'PATCH',
+      headers: { cookie: cookieHeader, 'content-type': 'application/json' },
+      body: JSON.stringify({ title: '子路径已更新标题' }),
+    });
+    assert.equal(patchRes.status, 200);
+    const patchJson = (await patchRes.json()) as { item: { title: string } };
+    assert.equal(patchJson.item.title, '子路径已更新标题');
+
+    const deleteRes = await fetch(`${origin}/poc-uploader/api/competitors/${created.item.id}`, {
+      method: 'DELETE',
+      headers: { cookie: cookieHeader },
+    });
+    assert.equal(deleteRes.status, 200);
+    const deleteJson = (await deleteRes.json()) as { ok: boolean; id: string };
+    assert.equal(deleteJson.ok, true);
+    assert.equal(deleteJson.id, created.item.id);
+  } finally {
+    if (apiServer) {
+      await new Promise<void>((r) => apiServer!.close(() => r()));
+    }
+    await new Promise<void>((r) => fmServer.close(() => r()));
+    await rm(workDir, { recursive: true, force: true });
+  }
+});

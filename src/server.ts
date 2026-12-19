@@ -43,12 +43,13 @@ function main() {
     fileManager,
     storage,
     auth,
+    basePath: config.basePath,
     publicDir,
   });
 
   const server = app.listen(config.port, '0.0.0.0', () => {
     console.log(
-      `[competitor-ops-uploader] listening on http://0.0.0.0:${config.port} (auth=${auth.isEnabled() ? 'enabled' : 'open'})`,
+      `[competitor-ops-uploader] listening on http://0.0.0.0:${config.port}${config.basePath || '/'} (basePath=${config.basePath || '/'}, auth=${auth.isEnabled() ? 'enabled' : 'open'})`,
     );
   });
 
