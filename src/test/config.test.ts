@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ConfigError, loadConfig, loadDatabaseConfig, parseBasePath } from '../config.js';
+import { ConfigError, loadConfig, loadDatabaseConfig, parseBasePath, parseDatabaseSchema } from '../config.js';
 
 const BASE_ENV = {
   FILE_MANAGER_INTERNAL_APP_ID: 'aigc-service',
@@ -225,6 +225,76 @@ test('parseBasePath and loadConfig normalize BASE_PATH and reject unsafe values'
     assert.throws(
       () => loadConfig({ ...minEnv, BASE_PATH: invalid }),
       (err: unknown) => err instanceof ConfigError,
+    );
+  }
+});
+
+test('DATABASE_SCHEMA and DATABASE_URL ?options= configure pg Pool options and reject invalid schema identifiers', () => {
+  const minEnv = {
+    FILE_MANAGER_INTERNAL_APP_ID: 'aigc-service',
+    FILE_MANAGER_INTERNAL_APP_SECRET: 'fakeTokenKey',
+    OBS_BUCKET: 'my-bucket',
+  };
+
+  // 1. DATABASE_SCHEMA alone sets -c search_path=<schema>,public
+  const withSchema = loadConfig({
+    ...minEnv,
+    DATABASE_URL: 'postgres://user:pass@postgres-host:5432/aigc',
+    DATABASE_SCHEMA: 'aigc_creation_service',
+  });
+  assert.equal(withSchema.database.options, '-c search_path=aigc_creation_service,public');
+
+  // 2. DATABASE_URL ?options= passthrough when DATABASE_SCHEMA is unset
+  const withUrlOptions = loadDatabaseConfig({
+    DATABASE_URL:
+      'postgres://user:pass@postgres-host:5432/aigc?options=-csearch_path%3Daigc_creation_service%2Cpublic',
+  });
+  assert.equal(withUrlOptions.options, '-csearch_path=aigc_creation_service,public');
+
+  // 3. Coexistence: DATABASE_SCHEMA + non-search_path URL options preserves both
+  const withBoth = loadDatabaseConfig({
+    DATABASE_URL: 'postgres://user:pass@postgres-host:5432/aigc?options=-c%20statement_timeout%3D5000',
+    DATABASE_SCHEMA: 'aigc_creation_service',
+  });
+  assert.equal(withBoth.options, '-c statement_timeout=5000 -c search_path=aigc_creation_service,public');
+
+  // 3b. Priority: DATABASE_SCHEMA overrides existing search_path in URL options while keeping other options
+  const overrideSearchPath = loadDatabaseConfig({
+    DATABASE_URL:
+      'postgres://user:pass@postgres-host:5432/aigc?options=-c%20statement_timeout%3D5000%20-csearch_path%3Dold_schema%2Cpublic',
+    DATABASE_SCHEMA: 'aigc_creation_service',
+  });
+  assert.equal(overrideSearchPath.options, '-c statement_timeout=5000 -c search_path=aigc_creation_service,public');
+
+  // 4. Blank/undefined DATABASE_SCHEMA is treated as unset
+  assert.equal(parseDatabaseSchema(undefined), undefined);
+  assert.equal(parseDatabaseSchema(''), undefined);
+  assert.equal(parseDatabaseSchema('   '), undefined);
+  assert.equal(parseDatabaseSchema('_valid_63_' + 'a'.repeat(53)), '_valid_63_' + 'a'.repeat(53));
+
+  // 5. Invalid DATABASE_SCHEMA values throw ConfigError
+  for (const invalid of [
+    'aigc;DROP',
+    'MySchema',
+    'aigc,public',
+    '"aigc"',
+    "'aigc'",
+    'aigc schema',
+    '1bad_start',
+    'a'.repeat(64),
+  ]) {
+    assert.throws(
+      () => parseDatabaseSchema(invalid),
+      (err: unknown) => err instanceof ConfigError && /DATABASE_SCHEMA/.test(err.message),
+      `Expected ConfigError for invalid DATABASE_SCHEMA=${JSON.stringify(invalid)}`,
+    );
+    assert.throws(
+      () =>
+        loadDatabaseConfig({
+          DATABASE_URL: 'postgres://user:pass@postgres-host:5432/aigc',
+          DATABASE_SCHEMA: invalid,
+        }),
+      (err: unknown) => err instanceof ConfigError && /DATABASE_SCHEMA/.test(err.message),
     );
   }
 });

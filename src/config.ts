@@ -7,6 +7,7 @@ export interface DatabasePoolConfig {
   user: string;
   password: string;
   ssl?: boolean | { rejectUnauthorized: boolean };
+  options?: string;
 }
 
 export interface AppConfig {
@@ -149,6 +150,37 @@ interface ParsedUrlDatabase {
   user?: string;
   password?: string;
   ssl?: boolean | { rejectUnauthorized: boolean };
+  options?: string;
+}
+
+const PG_SCHEMA_IDENTIFIER_REGEX = /^[a-z_][a-z0-9_]{0,62}$/u;
+
+export function parseDatabaseSchema(raw: string | undefined): string | undefined {
+  if (raw === undefined || raw.trim() === '') {
+    return undefined;
+  }
+  const value = raw.trim();
+  if (!PG_SCHEMA_IDENTIFIER_REGEX.test(value)) {
+    throw new ConfigError(
+      'DATABASE_SCHEMA must be a valid PostgreSQL identifier matching /^[a-z_][a-z0-9_]{0,62}$/',
+    );
+  }
+  return value;
+}
+
+function resolveDatabaseOptions(schema: string | undefined, urlOptions: string | undefined): string | undefined {
+  if (!schema) {
+    return urlOptions || undefined;
+  }
+  const searchPathOption = `-c search_path=${schema},public`;
+  if (!urlOptions) {
+    return searchPathOption;
+  }
+  const withoutSearchPath = urlOptions
+    .replace(/(?:-c\s*|--)?search_path\s*=\s*(?:"[^"]*"|'[^']*'|[^\s]+)/giu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return withoutSearchPath ? `${withoutSearchPath} ${searchPathOption}` : searchPathOption;
 }
 
 function safeDecodeComponent(value: string, fieldName: string): string {
@@ -215,6 +247,9 @@ function parseDatabaseUrl(rawUrl: string): ParsedUrlDatabase {
     }
   }
 
+  const rawOptions = url.searchParams.get('options')?.trim();
+  const options = rawOptions ? rawOptions : undefined;
+
   return {
     host,
     port,
@@ -222,6 +257,7 @@ function parseDatabaseUrl(rawUrl: string): ParsedUrlDatabase {
     ...(user ? { user } : {}),
     ...(password !== undefined && password.length > 0 ? { password } : {}),
     ...(ssl !== undefined ? { ssl } : {}),
+    ...(options ? { options } : {}),
   };
 }
 
@@ -232,6 +268,7 @@ export function loadDatabaseConfig(env: Record<string, string | undefined>): Dat
   const envUser = (env.DB_USER ?? '').trim();
   const envPassword = env.DB_PASSWORD;
   const envSsl = parseOptionalBoolean(env.DB_SSL, 'DB_SSL');
+  const envSchema = parseDatabaseSchema(env.DATABASE_SCHEMA);
 
   if (!databaseUrl && (!envHost || !envName)) {
     throw new ConfigError(
@@ -250,6 +287,7 @@ export function loadDatabaseConfig(env: Record<string, string | undefined>): Dat
   const hasEnvPassword = envPassword !== undefined && envPassword.length > 0;
   const password = hasEnvPassword ? envPassword : (parsedUrl?.password ?? '');
   const ssl = envSsl !== undefined ? envSsl : parsedUrl?.ssl;
+  const options = resolveDatabaseOptions(envSchema, parsedUrl?.options);
 
   if (!host) {
     throw new ConfigError('Database host is required (set DATABASE_URL or DB_HOST)');
@@ -271,6 +309,7 @@ export function loadDatabaseConfig(env: Record<string, string | undefined>): Dat
     user,
     password,
     ...(ssl !== undefined ? { ssl } : {}),
+    ...(options !== undefined ? { options } : {}),
   };
 }
 

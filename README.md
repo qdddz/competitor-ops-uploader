@@ -60,13 +60,14 @@ npm run dev
 | `OBS_REGION` | 否 | `cn-north-4` | OBS 区域（不参与预签名上传，保留作部署配置兼容） |
 | `OBS_PATH_STYLE` | 否 | `true` | 路径风格开关（不参与预签名上传，保留作部署配置兼容） |
 | `OBS_CA_BUNDLE` | 否 | - | CA 证书路径配置（不参与预签名上传，保留作部署配置兼容） |
-| `DATABASE_URL` | 条件必填 | - | 同 VPC PostgreSQL 连接串（支持不含账密如 `postgres://postgres-host:5432/aigc` 搭配 `DB_USER`/`DB_PASSWORD`，也兼容完整带账密 URL） |
+| `DATABASE_URL` | 条件必填 | - | 同 VPC PostgreSQL 连接串（支持不含账密如 `postgres://postgres-host:5432/aigc` 搭配 `DB_USER`/`DB_PASSWORD`，也兼容完整带账密 URL；支持 `?options=` 查询参数透传给 `pg.Pool`） |
 | `DB_USER` | 条件必填 | - | 数据库用户名（与无账密 `DATABASE_URL` 或全拆分变量搭配；若同时存在则优先覆盖 `DATABASE_URL` 中的用户名） |
 | `DB_PASSWORD` | 条件必填 | - | 数据库密码（直接结构化传入 `pg.Pool`，含 `@`/`#`/`%`/`?`/`:` 等特殊字符无需 URL 转义；若存在则优先覆盖 `DATABASE_URL` 中的密码） |
 | `DB_HOST` | 条件必填 | - | 全拆分模式数据库主机（未提供 `DATABASE_URL` 时必填） |
 | `DB_PORT` | 否 | `5432` | 数据库端口（默认 `5432`） |
 | `DB_NAME` | 条件必填 | - | 全拆分模式数据库名（未提供 `DATABASE_URL` 时必填） |
 | `DB_SSL` | 否 | - | 是否启用 TLS（`true` / `false`，优先于 `DATABASE_URL` 中的 `sslmode`） |
+| `DATABASE_SCHEMA` | 否 | - | 自定义 PostgreSQL schema（如 `aigc_creation_service`，合法标识符 `/^[a-z_][a-z0-9_]{0,62}$/`）。无需数据库 `ALTER ROLE`，自动向 `pg.Pool` 传入 `options: "-c search_path=<schema>,public"`；若 `DATABASE_URL` 含不含 `search_path` 的 `?options=` 则自动拼接保留两者 |
 | `PORT` | 否 | `3800` | HTTP 服务监听端口 |
 | `BASE_PATH` | 否 | - | 子路径挂载前缀（默认留空或 `/` 表示根路径 `/`）。例如外层网关剥离 `/vgee`、Ingress `path: /poc-uploader` 不剥离前缀时设为 `/poc-uploader` |
 | `ADMIN_PASSWORD` | 否 | - | 可选后台访问口令（设置后启用 HttpOnly Cookie 登录态） |

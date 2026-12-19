@@ -18,6 +18,7 @@ services:
     #   DB_USER: ${DB_USER:-}
     #   DB_PASSWORD: ${DB_PASSWORD:-}
     #   DB_SSL: ${DB_SSL:-}
+    #   DATABASE_SCHEMA: ${DATABASE_SCHEMA:-}
     #   BASE_PATH: ${BASE_PATH:-}
     ports:
       - "${PORT:-3800}:${PORT:-3800}"

@@ -47,9 +47,10 @@ function main() {
     publicDir,
   });
 
+  const dbOptionsSummary = config.database.options ?? 'default';
   const server = app.listen(config.port, '0.0.0.0', () => {
     console.log(
-      `[competitor-ops-uploader] listening on http://0.0.0.0:${config.port}${config.basePath || '/'} (basePath=${config.basePath || '/'}, auth=${auth.isEnabled() ? 'enabled' : 'open'})`,
+      `[competitor-ops-uploader] listening on http://0.0.0.0:${config.port}${config.basePath || '/'} (basePath=${config.basePath || '/'}, db=${config.database.host}:${config.database.port}/${config.database.database}, dbOptions=${dbOptionsSummary}, auth=${auth.isEnabled() ? 'enabled' : 'open'})`,
     );
   });
 
