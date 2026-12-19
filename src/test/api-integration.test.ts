@@ -1093,6 +1093,15 @@ test('API integration: reset-analysis, status=active|archived|all, restore (with
     assert.ok(resetAJson.item.videoPreviewUrl);
     assert.match(resetAJson.message, /引用创作/);
 
+    const resetSql = pg.queries.find((q) => q.text.includes('UPDATE t_competitor_video') && q.text.includes('id = $2::text'));
+    assert.ok(resetSql, 'resetAnalysisId SQL must explicitly cast $1 and $2 as ::text');
+    assert.match(resetSql.text, /id\s*=\s*\$2::text/);
+    assert.match(
+      resetSql.text,
+      /external_video_id\s*=\s*CASE\s+WHEN\s+external_video_id\s*=\s*\$1::text\s+THEN\s+\$2::text\s+ELSE\s+external_video_id\s+END/,
+    );
+    assert.match(resetSql.text, /WHERE\s+id\s*=\s*\$1::text/);
+
     // Old ID no longer exists -> 404
     const resetOldRes = await fetch(`${baseUrl}/api/competitors/${createdA.item.id}/reset-analysis`, {
       method: 'POST',

@@ -386,11 +386,11 @@ export class CompetitorRepository {
     const sql = `
       UPDATE t_competitor_video
       SET
-        id = $2,
-        external_video_id = CASE WHEN external_video_id = $1 THEN $2 ELSE external_video_id END,
+        id = $2::text,
+        external_video_id = CASE WHEN external_video_id = $1::text THEN $2::text ELSE external_video_id END,
         updated_at = now(),
         update_user_id = $4
-      WHERE id = $1
+      WHERE id = $1::text
         AND app_id = $3
         AND source_type = 'preset'
         AND visibility = 'public'
